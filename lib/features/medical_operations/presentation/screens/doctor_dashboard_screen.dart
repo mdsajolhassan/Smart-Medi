@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import '../../../../core/constants/baust_constants.dart';
 import '../../../../core/services/fcm_notification_service.dart';
+import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../../core/widgets/smart_medi_drawer.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../blood_bank/presentation/screens/blood_donor_directory.dart';
@@ -14,6 +18,26 @@ import 'pharmacist_inventory_screen.dart';
 
 enum DoctorStatus { available, inConsultation, emergencyDuty, offDuty }
 
+/// Normalizes legacy or abbreviated department names to canonical [BaustDepartments.departments] values.
+String normalizeSickLeaveDepartment(String? raw) {
+  final depts = BaustDepartments.departments;
+  if (raw == null || raw.trim().isEmpty) return depts.first;
+  final trimmed = raw.trim();
+  if (depts.contains(trimmed)) return trimmed;
+  final upper = trimmed.toUpperCase();
+  for (final dept in depts) {
+    final codeMatch = RegExp(r'\(([^)]+)\)').firstMatch(dept);
+    final code = codeMatch?.group(1)?.toUpperCase();
+    if (code != null && (upper == code || upper.contains(' $code') || upper.endsWith(code))) {
+      return dept;
+    }
+    if (dept.toUpperCase().contains(upper) || upper.contains(dept.toUpperCase())) {
+      return dept;
+    }
+  }
+  return depts.first;
+}
+
 class DoctorDashboardScreen extends ConsumerStatefulWidget {
   final int initialTabIndex;
   const DoctorDashboardScreen({super.key, this.initialTabIndex = 0});
@@ -23,6 +47,9 @@ class DoctorDashboardScreen extends ConsumerStatefulWidget {
 }
 
 class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
+  static const bool _showDevTools =
+      kDebugMode || bool.fromEnvironment('SHOW_DEV_SANDBOX', defaultValue: false);
+
   late int _currentIndex;
   DoctorStatus _currentStatus = DoctorStatus.available;
   int _currentTokenNumber = 0;
@@ -34,25 +61,30 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
 
   // Dynamic Digital Sick Leaves Granted by Doctor
   final List<Map<String, dynamic>> _grantedSickLeaves = [];
+  StreamSubscription<QuerySnapshot>? _sickLeaveSubscription;
 
   @override
   void initState() {
     super.initState();
     _currentIndex = widget.initialTabIndex;
     _listenToEmergencyAlerts();
+    _listenToSickLeaves();
   }
 
   @override
   void dispose() {
     _sosSubscription?.cancel();
+    _sickLeaveSubscription?.cancel();
     super.dispose();
   }
 
   void _listenToEmergencyAlerts() {
+    if (Firebase.apps.isEmpty) return;
     try {
       _sosSubscription = FirebaseFirestore.instance
           .collection(FirestoreCollections.emergencyAlerts)
           .orderBy('triggeredAt', descending: true)
+          .limit(50)
           .snapshots()
           .listen((snapshot) {
         final List<Map<String, dynamic>> liveAlerts = [];
@@ -75,6 +107,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
 
             liveAlerts.add({
               'alertId': data['alertId'] ?? doc.id,
+              'studentUid': (data['studentId'] ?? '').toString(),
               'studentName': data['studentName'] ?? 'Unknown Student',
               'roll': data['studentRoll'] ?? data['studentId'] ?? 'N/A',
               'department': data['department'] ?? 'General',
@@ -88,6 +121,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                   : 'EMERGENCY',
               'time': timeDisplay,
               'status': status,
+              'acknowledgedByDoctorId': data['acknowledgedByDoctorId'],
               'emergencyContact': data['emergencyContact'],
             });
           }
@@ -99,29 +133,95 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
             _activeEmergencyAlerts.addAll(liveAlerts);
           });
         }
-      }, onError: (_) {});
+      }, onError: (e) {
+        debugPrint('[DoctorDashboard] Emergency alert stream error: $e');
+      });
     } catch (_) {}
   }
 
-  void _dispatchAmbulance(int index) {
-    final alert = _activeEmergencyAlerts[index];
-    final alertId = alert['alertId'];
+  void _listenToSickLeaves() {
+    if (Firebase.apps.isEmpty) return;
+    try {
+      _sickLeaveSubscription = FirebaseFirestore.instance
+          .collection('sick_leaves')
+          .orderBy('createdAt', descending: true)
+          .limit(50)
+          .snapshots()
+          .listen((snapshot) {
+        final List<Map<String, dynamic>> liveLeaves = [];
+        for (final doc in snapshot.docs) {
+          final data = doc.data();
+          liveLeaves.add({
+            'leaveId': data['leaveId'] ?? doc.id,
+            'studentId': data['studentId'] ?? '',
+            'studentName': data['studentName'] ?? 'Unknown Student',
+            'studentRoll': data['studentRoll'] ?? 'N/A',
+            'department': data['department'] ?? BaustDepartments.departments.first,
+            'days': data['days'] ?? 1,
+            'startDate': data['startDate'] ?? '',
+            'endDate': data['endDate'] ?? '',
+            'diagnosis': data['diagnosis'] ?? '',
+            'doctorNote': data['doctorNote'] ?? '',
+            'headOfDept': data['headOfDept'] ?? '',
+            'status': data['status'] ?? 'APPROVED & DISPATCHED',
+          });
+        }
 
+        if (mounted) {
+          setState(() {
+            _grantedSickLeaves.clear();
+            _grantedSickLeaves.addAll(liveLeaves);
+          });
+        }
+      }, onError: (e) {
+        debugPrint('[DoctorDashboard] Sick leave stream error: $e');
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _dispatchAmbulance(int index) async {
+    if (index < 0 || index >= _activeEmergencyAlerts.length) return;
+    final alert = _activeEmergencyAlerts[index];
+    final alertId = (alert['alertId'] ?? '').toString();
+    final messenger = ScaffoldMessenger.of(context);
+    final doctorUid = (Firebase.apps.isNotEmpty
+            ? FirebaseAuth.instance.currentUser?.uid
+            : null) ??
+        ref.read(authControllerProvider).userProfile?.uid;
+
+    final previousStatus = alert['status'];
     setState(() {
       alert['status'] = 'AMBULANCE_DISPATCHED';
     });
 
-    try {
-      FirebaseFirestore.instance
-          .collection(FirestoreCollections.emergencyAlerts)
-          .doc(alertId)
-          .update({
-        'status': 'AMBULANCE_DISPATCHED',
-        'acknowledgedAt': FieldValue.serverTimestamp(),
-      });
-    } catch (_) {}
+    if (Firebase.apps.isNotEmpty && !alertId.startsWith('sos_sim_')) {
+      try {
+        await FirebaseFirestore.instance
+            .collection(FirestoreCollections.emergencyAlerts)
+            .doc(alertId)
+            .update({
+          'status': 'AMBULANCE_DISPATCHED',
+          'acknowledgedAt': FieldValue.serverTimestamp(),
+          if (doctorUid != null && doctorUid.isNotEmpty)
+            'acknowledgedByDoctorId': doctorUid,
+        });
+      } catch (e) {
+        if (mounted) {
+          setState(() {
+            alert['status'] = previousStatus;
+          });
+        }
+        messenger.showSnackBar(
+          SnackBar(
+            backgroundColor: BaustColors.emergencyRed,
+            content: Text('Failed to dispatch ambulance: $e'),
+          ),
+        );
+        return;
+      }
+    }
 
-    ScaffoldMessenger.of(context).showSnackBar(
+    messenger.showSnackBar(
       SnackBar(
         backgroundColor: BaustColors.successGreen,
         content: Row(
@@ -139,25 +239,45 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
     );
   }
 
-  void _resolveAlert(int index) {
+  Future<void> _resolveAlert(int index) async {
+    if (index < 0 || index >= _activeEmergencyAlerts.length) return;
     final alert = _activeEmergencyAlerts[index];
-    final alertId = alert['alertId'];
+    final alertId = (alert['alertId'] ?? '').toString();
+    final messenger = ScaffoldMessenger.of(context);
 
     setState(() {
       _activeEmergencyAlerts.removeAt(index);
     });
 
-    try {
-      FirebaseFirestore.instance
-          .collection(FirestoreCollections.emergencyAlerts)
-          .doc(alertId)
-          .update({
-        'status': 'RESOLVED',
-        'resolvedAt': FieldValue.serverTimestamp(),
-      });
-    } catch (_) {}
+    if (Firebase.apps.isNotEmpty && !alertId.startsWith('sos_sim_')) {
+      try {
+        await FirebaseFirestore.instance
+            .collection(FirestoreCollections.emergencyAlerts)
+            .doc(alertId)
+            .update({
+          'status': 'RESOLVED',
+          'resolvedAt': FieldValue.serverTimestamp(),
+        });
+      } catch (e) {
+        if (mounted) {
+          setState(() {
+            _activeEmergencyAlerts.insert(
+              index.clamp(0, _activeEmergencyAlerts.length),
+              alert,
+            );
+          });
+        }
+        messenger.showSnackBar(
+          SnackBar(
+            backgroundColor: BaustColors.emergencyRed,
+            content: Text('Failed to resolve alert: $e'),
+          ),
+        );
+        return;
+      }
+    }
 
-    ScaffoldMessenger.of(context).showSnackBar(
+    messenger.showSnackBar(
       SnackBar(
         backgroundColor: BaustColors.primaryNavy,
         content: Text('Emergency for ${alert['studentName']} resolved and closed.'),
@@ -166,6 +286,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
   }
 
   void _logAlertToCheckIn(int index) {
+    if (index < 0 || index >= _activeEmergencyAlerts.length) return;
     final alert = _activeEmergencyAlerts[index];
     final user = ref.read(authControllerProvider).userProfile;
     final staffInfo = '${user?.displayName ?? "Medical Doctor"} (${user?.designation ?? "Doctor"})';
@@ -240,12 +361,13 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
     );
   }
 
-  void _showGrantSickLeaveSheet({
+  Future<void> _showGrantSickLeaveSheet({
     String? initialName,
     String? initialRoll,
     String? initialDept,
     String? initialDiagnosis,
-  }) {
+    String? initialStudentId,
+  }) async {
     final nameController = TextEditingController(text: initialName ?? '');
     final rollController = TextEditingController(text: initialRoll ?? '');
     final diagnosisController = TextEditingController(
@@ -255,24 +377,23 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
       text: 'Strict bed rest advised. Exempt from laboratory work and tests.',
     );
     int selectedDays = 3;
-    String selectedDept = initialDept ?? 'Dept of CSE';
+    final departmentOptions = BaustDepartments.departments;
+    String selectedDept = normalizeSickLeaveDepartment(initialDept);
+    final messenger = ScaffoldMessenger.of(context);
 
-    final departmentOptions = [
-      'Dept of CSE',
-      'Dept of EEE',
-      'Dept of ME',
-      'Dept of IPE',
-      'Dept of Civil Engineering',
-      'School of Business (BBA)',
-      'Dept of English',
-    ];
-
-    showModalBottomSheet(
+    await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) {
-        return StatefulBuilder(
+      builder: (ctx) => ModalControllerScope(
+        controllers: [
+          nameController,
+          rollController,
+          diagnosisController,
+          noteController,
+        ],
+        builder: (scopeCtx) {
+          return StatefulBuilder(
           builder: (modalContext, setModalState) {
             final now = DateTime.now();
             final endDate = now.add(Duration(days: selectedDays));
@@ -531,14 +652,14 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                           letterSpacing: 0.8,
                         ),
                       ),
-                      onPressed: () {
+                      onPressed: () async {
                         final studentName = nameController.text.trim();
                         final studentRoll = rollController.text.trim();
                         final diagnosis = diagnosisController.text.trim();
                         final note = noteController.text.trim();
 
                         if (studentName.isEmpty || studentRoll.isEmpty) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                          messenger.showSnackBar(
                             const SnackBar(
                               backgroundColor: BaustColors.emergencyRed,
                               content: Text('Please provide student name and roll number.'),
@@ -547,10 +668,11 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                           return;
                         }
 
-                        Navigator.pop(modalContext);
-
+                        final leaveId =
+                            'SL-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
                         final newLeave = {
-                          'leaveId': 'SL-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}',
+                          'leaveId': leaveId,
+                          'studentId': initialStudentId ?? '',
                           'studentName': studentName,
                           'studentRoll': studentRoll,
                           'department': selectedDept,
@@ -559,22 +681,39 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                           'endDate': '${endDate.day}/${endDate.month}/${endDate.year}',
                           'diagnosis': diagnosis,
                           'doctorNote': note,
-                          'headOfDept': 'Dr. Md Nakib Hayat Chowdhury (Head of Department, CSE - 01769675560)',
+                          'headOfDept': 'Head of Department ($selectedDept)',
                           'status': 'APPROVED & DISPATCHED',
                         };
 
-                        setState(() {
-                          _grantedSickLeaves.insert(0, newLeave);
-                        });
+                        if (Firebase.apps.isNotEmpty) {
+                          try {
+                            await FirebaseFirestore.instance.collection('sick_leaves').add({
+                              ...newLeave,
+                              'createdAt': FieldValue.serverTimestamp(),
+                            });
+                          } catch (e) {
+                            messenger.showSnackBar(
+                              SnackBar(
+                                backgroundColor: BaustColors.emergencyRed,
+                                content: Text('Failed to dispatch sick leave: $e'),
+                              ),
+                            );
+                            return;
+                          }
+                        }
 
-                        try {
-                          FirebaseFirestore.instance.collection('sick_leaves').add({
-                            ...newLeave,
-                            'createdAt': FieldValue.serverTimestamp(),
+                        if (modalContext.mounted) {
+                          Navigator.pop(modalContext);
+                        }
+
+                        if (mounted) {
+                          setState(() {
+                            _grantedSickLeaves.removeWhere((l) => l['leaveId'] == leaveId);
+                            _grantedSickLeaves.insert(0, newLeave);
                           });
-                        } catch (_) {}
+                        }
 
-                        ScaffoldMessenger.of(context).showSnackBar(
+                        messenger.showSnackBar(
                           SnackBar(
                             backgroundColor: BaustColors.successGreen,
                             duration: const Duration(seconds: 4),
@@ -585,7 +724,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                                 Expanded(
                                   child: Text(
                                     'Sick leave granted for $studentName ($selectedDays ${selectedDays == 1 ? "day" : "days"})! '
-                                    'Dispatched to Head of Department (CSE).',
+                                    'Dispatched to Head of Department ($selectedDept).',
                                   ),
                                 ),
                               ],
@@ -599,8 +738,9 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
               ),
             );
           },
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -773,7 +913,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                       message: 'Patient Lookup',
                       child: TextButton.icon(
                         style: TextButton.styleFrom(
-                          foregroundColor: BaustColors.primaryNavy,
+                          foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
                         icon: const Icon(Icons.person_search_outlined, size: 18),
@@ -790,7 +930,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                       message: 'Patient Check-in Log',
                       child: TextButton.icon(
                         style: TextButton.styleFrom(
-                          foregroundColor: BaustColors.primaryNavy,
+                          foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
                         icon: const Icon(Icons.assignment_ind_outlined, size: 18),
@@ -807,7 +947,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                       message: 'Pharmacy Inventory',
                       child: TextButton.icon(
                         style: TextButton.styleFrom(
-                          foregroundColor: BaustColors.primaryNavy,
+                          foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
                         icon: const Icon(Icons.medication_outlined, size: 18),
@@ -824,7 +964,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                       message: 'Blood Donor Directory',
                       child: TextButton.icon(
                         style: TextButton.styleFrom(
-                          foregroundColor: BaustColors.primaryNavy,
+                          foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
                         icon: const Icon(Icons.volunteer_activism_outlined, size: 18),
@@ -920,11 +1060,12 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
               );
             },
           ),
-          IconButton(
-            tooltip: 'Simulate Incoming SOS Alert',
-            icon: const Icon(Icons.notification_add_outlined),
-            onPressed: _simulateIncomingSos,
-          ),
+          if (_showDevTools)
+            IconButton(
+              tooltip: 'Simulate Incoming SOS Alert',
+              icon: const Icon(Icons.notification_add_outlined),
+              onPressed: _simulateIncomingSos,
+            ),
           IconButton(
             tooltip: 'Sign Out',
             icon: const Icon(Icons.logout_rounded),
@@ -936,19 +1077,21 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
         index: _currentIndex,
         children: tabs,
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        heroTag: 'doctor_fab_scan',
-        backgroundColor: BaustColors.primaryArmyGreen,
-        foregroundColor: Colors.white,
-        elevation: 4,
-        icon: const Icon(Icons.document_scanner_outlined),
-        label: const Text(
-          'Scan Prescription',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
-        tooltip: 'Scan Paper Prescription',
-        onPressed: _showQuickPrescriptionPicker,
-      ),
+      floatingActionButton: _currentIndex == 2
+          ? null
+          : FloatingActionButton.extended(
+              heroTag: 'doctor_fab_scan',
+              backgroundColor: BaustColors.primaryArmyGreen,
+              foregroundColor: Colors.white,
+              elevation: 4,
+              icon: const Icon(Icons.document_scanner_outlined),
+              label: const Text(
+                'Scan Prescription',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              tooltip: 'Scan Paper Prescription',
+              onPressed: _showQuickPrescriptionPicker,
+            ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
         onDestinationSelected: (idx) => setState(() => _currentIndex = idx),
@@ -1157,20 +1300,25 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Row(
-              children: [
-                Icon(Icons.assignment_ind, color: BaustColors.primaryNavy, size: 18),
-                SizedBox(width: 6),
-                Text(
-                  'PATIENT CHECK-IN & VISIT TRACKER',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.8,
-                    color: BaustColors.primaryNavy,
+            const Expanded(
+              child: Row(
+                children: [
+                  Icon(Icons.assignment_ind, color: BaustColors.primaryNavy, size: 18),
+                  SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      'PATIENT CHECK-IN & VISIT TRACKER',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 0.8,
+                        color: BaustColors.primaryNavy,
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
             TextButton.icon(
               onPressed: () {
@@ -1349,12 +1497,15 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    Text(
-                      _getStatusLabel(_currentStatus),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: _getStatusColor(_currentStatus),
+                    Expanded(
+                      child: Text(
+                        _getStatusLabel(_currentStatus),
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: _getStatusColor(_currentStatus),
+                        ),
                       ),
                     ),
                   ],
@@ -1388,37 +1539,40 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          SegmentedButton<DoctorStatus>(
-            style: ButtonStyle(
-              visualDensity: VisualDensity.compact,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SegmentedButton<DoctorStatus>(
+              style: const ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              segments: const [
+                ButtonSegment(
+                  value: DoctorStatus.available,
+                  label: Text('Available', style: TextStyle(fontSize: 11)),
+                  icon: Icon(Icons.check_circle_outline, size: 16),
+                ),
+                ButtonSegment(
+                  value: DoctorStatus.inConsultation,
+                  label: Text('Busy', style: TextStyle(fontSize: 11)),
+                  icon: Icon(Icons.timer_outlined, size: 16),
+                ),
+                ButtonSegment(
+                  value: DoctorStatus.emergencyDuty,
+                  label: Text('Emergency', style: TextStyle(fontSize: 11)),
+                  icon: Icon(Icons.emergency_outlined, size: 16),
+                ),
+                ButtonSegment(
+                  value: DoctorStatus.offDuty,
+                  label: Text('Off Duty', style: TextStyle(fontSize: 11)),
+                  icon: Icon(Icons.power_settings_new, size: 16),
+                ),
+              ],
+              selected: {_currentStatus},
+              onSelectionChanged: (Set<DoctorStatus> newSelection) {
+                setState(() => _currentStatus = newSelection.first);
+              },
             ),
-            segments: const [
-              ButtonSegment(
-                value: DoctorStatus.available,
-                label: Text('Available', style: TextStyle(fontSize: 11)),
-                icon: Icon(Icons.check_circle_outline, size: 16),
-              ),
-              ButtonSegment(
-                value: DoctorStatus.inConsultation,
-                label: Text('Busy', style: TextStyle(fontSize: 11)),
-                icon: Icon(Icons.timer_outlined, size: 16),
-              ),
-              ButtonSegment(
-                value: DoctorStatus.emergencyDuty,
-                label: Text('Emergency', style: TextStyle(fontSize: 11)),
-                icon: Icon(Icons.emergency_outlined, size: 16),
-              ),
-              ButtonSegment(
-                value: DoctorStatus.offDuty,
-                label: Text('Off Duty', style: TextStyle(fontSize: 11)),
-                icon: Icon(Icons.power_settings_new, size: 16),
-              ),
-            ],
-            selected: {_currentStatus},
-            onSelectionChanged: (Set<DoctorStatus> newSelection) {
-              setState(() => _currentStatus = newSelection.first);
-            },
           ),
         ],
       ),
@@ -1434,20 +1588,25 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Row(
-              children: [
-                const Icon(Icons.notifications_active, color: BaustColors.emergencyRed, size: 18),
-                const SizedBox(width: 6),
-                Text(
-                  'LIVE EMERGENCY SOS ALERTS ($alertCount)',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 1,
-                    color: BaustColors.emergencyRed,
+            Expanded(
+              child: Row(
+                children: [
+                  const Icon(Icons.notifications_active, color: BaustColors.emergencyRed, size: 18),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      'LIVE EMERGENCY SOS ALERTS ($alertCount)',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1,
+                        color: BaustColors.emergencyRed,
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
             if (alertCount > 0)
               Container(
@@ -1474,13 +1633,15 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
               borderRadius: BorderRadius.circular(14),
               border: Border.all(color: Colors.green.shade200),
             ),
-            child: const Row(
+              child: const Row(
               children: [
                 Icon(Icons.check_circle, color: BaustColors.successGreen, size: 24),
                 SizedBox(width: 12),
-                Text(
-                  'No active campus medical emergencies at this moment.',
-                  style: TextStyle(fontSize: 13, color: BaustColors.textDark),
+                Expanded(
+                  child: Text(
+                    'No active campus medical emergencies at this moment.',
+                    style: TextStyle(fontSize: 13, color: BaustColors.textDark),
+                  ),
                 ),
               ],
             ),
@@ -1635,7 +1796,12 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                             onPressed: () => _showGrantSickLeaveSheet(
                               initialName: alert['studentName'],
                               initialRoll: alert['roll'],
+                              initialDept: alert['department'],
                               initialDiagnosis: alert['symptom'],
+                              initialStudentId: (alert['studentUid'] != null &&
+                                      alert['studentUid'].toString().isNotEmpty)
+                                  ? alert['studentUid'].toString()
+                                  : null,
                             ),
                           ),
                         ),
@@ -1777,20 +1943,25 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  const Icon(Icons.assignment_turned_in, color: BaustColors.primaryArmyGreen, size: 20),
-                  const SizedBox(width: 8),
-                  Text(
-                    'DIGITAL SICK LEAVE REGISTER (${_grantedSickLeaves.length})',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 1,
-                      color: BaustColors.primaryArmyGreen,
+              Expanded(
+                child: Row(
+                  children: [
+                    const Icon(Icons.assignment_turned_in, color: BaustColors.primaryArmyGreen, size: 20),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        'DIGITAL SICK LEAVE REGISTER (${_grantedSickLeaves.length})',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 1,
+                          color: BaustColors.primaryArmyGreen,
+                        ),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               TextButton.icon(
                 style: TextButton.styleFrom(
@@ -1883,14 +2054,14 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                         color: Colors.green.shade50,
                         borderRadius: BorderRadius.circular(6),
                       ),
-                      child: const Row(
+                      child: Row(
                         children: [
-                          Icon(Icons.check_circle, size: 12, color: BaustColors.successGreen),
-                          SizedBox(width: 6),
+                          const Icon(Icons.check_circle, size: 12, color: BaustColors.successGreen),
+                          const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              'Dispatched to Head of Department (CSE)',
-                              style: TextStyle(
+                              'Dispatched to Head of Department (${leave['department'] ?? BaustDepartments.departments.first})',
+                              style: const TextStyle(
                                 fontSize: 10,
                                 fontWeight: FontWeight.bold,
                                 color: BaustColors.successGreen,

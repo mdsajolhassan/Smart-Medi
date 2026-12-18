@@ -39,7 +39,7 @@ class _MainDashboardScreenState extends ConsumerState<MainDashboardScreen> {
       case 2:
         return 'Campus Blood Bank';
       case 3:
-        return 'AI Medical Summary';
+        return 'Medical Summary';
       default:
         return 'Smart Medi — BAUST';
     }

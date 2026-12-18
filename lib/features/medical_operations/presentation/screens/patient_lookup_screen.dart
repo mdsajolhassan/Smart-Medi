@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../dashboard/presentation/screens/detailed_medical_history_screen.dart';
+import '../../../dashboard/presentation/widgets/doctor_allergies_banner.dart';
 import '../widgets/student_department_directory.dart';
 
 class PatientLookupScreen extends ConsumerStatefulWidget {
@@ -457,6 +458,7 @@ class _PatientLookupScreenState extends ConsumerState<PatientLookupScreen> {
     final String bloodGroup = (data['bloodGroup']?.toString().trim().isNotEmpty ?? false)
         ? data['bloodGroup'].toString().trim()
         : 'Not found - confirm with patient';
+    final bool isBloodVerified = data['bloodGroupVerified'] == true;
 
     return InkWell(
       onTap: () => _viewPatientHistory(data, uid),
@@ -536,12 +538,12 @@ class _PatientLookupScreenState extends ConsumerState<PatientLookupScreen> {
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                       decoration: BoxDecoration(
-                        color: Colors.amber.shade900,
+                        color: isBloodVerified ? BaustColors.successGreen : Colors.amber.shade900,
                         borderRadius: BorderRadius.circular(4),
                       ),
-                      child: const Text(
-                        'Unverified',
-                        style: TextStyle(
+                      child: Text(
+                        isBloodVerified ? 'Verified' : 'Unverified',
+                        style: const TextStyle(
                           color: Colors.white,
                           fontSize: 10,
                           fontWeight: FontWeight.bold,
@@ -554,6 +556,10 @@ class _PatientLookupScreenState extends ConsumerState<PatientLookupScreen> {
             ),
 
             const Divider(height: 24),
+
+            // Critical Allergies Alert Banner (Doctor View)
+            DoctorAllergiesBanner(patientProfile: data),
+            const SizedBox(height: 14),
 
             // Metadata rows
             _buildMetaRow(Icons.school_outlined, 'Department', department),

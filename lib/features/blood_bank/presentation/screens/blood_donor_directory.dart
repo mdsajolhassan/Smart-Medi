@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
@@ -241,13 +242,16 @@ class _BloodDonorDirectoryScreenState
   @override
   Widget build(BuildContext context) {
     Stream<QuerySnapshot<Map<String, dynamic>>>? donorStream;
-    try {
-      donorStream = FirebaseFirestore.instance
-          .collection('blood_donors')
-          .where('isAvailable', isEqualTo: true)
-          .snapshots();
-    } catch (_) {
-      donorStream = null;
+    if (Firebase.apps.isNotEmpty) {
+      try {
+        donorStream = FirebaseFirestore.instance
+            .collection('blood_donors')
+            .where('isAvailable', isEqualTo: true)
+            .limit(100)
+            .snapshots();
+      } catch (_) {
+        donorStream = null;
+      }
     }
 
     return Scaffold(
@@ -467,7 +471,22 @@ class _BloodDonorDirectoryScreenState
 
               // Donors List
               Expanded(
-                child: displayedDonors.isEmpty
+                child: snapshot.hasError
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text(
+                            'Unable to load blood donors: ${snapshot.error}',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: BaustColors.emergencyRed, fontSize: 13),
+                          ),
+                        ),
+                      )
+                    : (snapshot.connectionState == ConnectionState.waiting &&
+                            !snapshot.hasData &&
+                            donorStream != null)
+                        ? const Center(child: CircularProgressIndicator())
+                        : displayedDonors.isEmpty
                     ? Center(
                         child: Padding(
                           padding: const EdgeInsets.all(24),
@@ -575,16 +594,24 @@ class _BloodDonorDirectoryScreenState
                                                   padding: const EdgeInsets.symmetric(
                                                       horizontal: 6, vertical: 2),
                                                   decoration: BoxDecoration(
-                                                    color: Colors.amber.shade50,
+                                                    color: donor.bloodGroupVerified
+                                                        ? Colors.green.shade50
+                                                        : Colors.amber.shade50,
                                                     borderRadius: BorderRadius.circular(4),
-                                                    border: Border.all(color: Colors.amber.shade400),
+                                                    border: Border.all(
+                                                      color: donor.bloodGroupVerified
+                                                          ? Colors.green.shade400
+                                                          : Colors.amber.shade400,
+                                                    ),
                                                   ),
                                                   child: Text(
-                                                    'Unverified',
+                                                    donor.bloodGroupVerified ? 'Verified' : 'Unverified',
                                                     style: TextStyle(
                                                       fontSize: 9,
                                                       fontWeight: FontWeight.bold,
-                                                      color: Colors.amber.shade900,
+                                                      color: donor.bloodGroupVerified
+                                                          ? BaustColors.successGreen
+                                                          : Colors.amber.shade900,
                                                     ),
                                                   ),
                                                 ),
@@ -650,10 +677,15 @@ class _BloodDonorDirectoryScreenState
                                   const Divider(height: 1),
                                   const SizedBox(height: 10),
 
-                                  // Action Row
-                                  Row(
+                                  // Action Row (wraps gracefully on narrow 360px screens)
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    alignment: WrapAlignment.spaceBetween,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
                                     children: [
                                       Row(
+                                        mainAxisSize: MainAxisSize.min,
                                         children: [
                                           Icon(
                                             hasPhone ? Icons.phone : Icons.phone_disabled,
@@ -671,32 +703,36 @@ class _BloodDonorDirectoryScreenState
                                           ),
                                         ],
                                       ),
-                                      const Spacer(),
-                                      OutlinedButton.icon(
-                                        style: OutlinedButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                          side: BorderSide(
-                                            color: hasPhone ? BaustColors.primaryArmyGreen : Colors.grey.shade400,
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          OutlinedButton.icon(
+                                            style: OutlinedButton.styleFrom(
+                                              visualDensity: VisualDensity.compact,
+                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                              side: BorderSide(
+                                                color: hasPhone ? BaustColors.primaryArmyGreen : Colors.grey.shade400,
+                                              ),
+                                              foregroundColor:
+                                                  hasPhone ? BaustColors.primaryArmyGreen : Colors.grey.shade700,
+                                            ),
+                                            icon: Icon(hasPhone ? Icons.call : Icons.info_outline, size: 14),
+                                            label: Text(hasPhone ? 'Contact' : 'Details', style: const TextStyle(fontSize: 12)),
+                                            onPressed: () => _callDonor(donor),
                                           ),
-                                          foregroundColor:
-                                              hasPhone ? BaustColors.primaryArmyGreen : Colors.grey.shade700,
-                                        ),
-                                        icon: Icon(hasPhone ? Icons.call : Icons.info_outline, size: 14),
-                                        label: Text(hasPhone ? 'Contact' : 'Details', style: const TextStyle(fontSize: 12)),
-                                        onPressed: () => _callDonor(donor),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      ElevatedButton.icon(
-                                        style: ElevatedButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          backgroundColor: BaustColors.emergencyRed,
-                                          foregroundColor: Colors.white,
-                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                        ),
-                                        icon: const Icon(Icons.emergency_outlined, size: 14),
-                                        label: const Text('SOS Request', style: TextStyle(fontSize: 12)),
-                                        onPressed: () => _sendEmergencyRequest(donor),
+                                          const SizedBox(width: 8),
+                                          ElevatedButton.icon(
+                                            style: ElevatedButton.styleFrom(
+                                              visualDensity: VisualDensity.compact,
+                                              backgroundColor: BaustColors.emergencyRed,
+                                              foregroundColor: Colors.white,
+                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                            ),
+                                            icon: const Icon(Icons.emergency_outlined, size: 14),
+                                            label: const Text('SOS Request', style: TextStyle(fontSize: 12)),
+                                            onPressed: () => _sendEmergencyRequest(donor),
+                                          ),
+                                        ],
                                       ),
                                     ],
                                   ),

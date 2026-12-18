@@ -38,6 +38,8 @@ class NewPrescriptionScreen extends ConsumerStatefulWidget {
   final List<String> knownAllergies;
   final String? studentDepartment;
   final String? studentBloodGroup;
+  final String? allergySource;
+  final bool isBloodGroupVerified;
   final Future<void> Function(PrescriptionModel rx)? onIssuePrescriptionOverride;
   final Future<ExtractedMedicalData> Function(PlatformFile file)? onScanOverride;
   final Future<PlatformFile?> Function()? onPickFileOverride;
@@ -50,6 +52,8 @@ class NewPrescriptionScreen extends ConsumerStatefulWidget {
     required this.knownAllergies,
     this.studentDepartment,
     this.studentBloodGroup,
+    this.allergySource,
+    this.isBloodGroupVerified = false,
     this.onIssuePrescriptionOverride,
     this.onScanOverride,
     this.onPickFileOverride,
@@ -80,6 +84,14 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
   bool _isFollowUpAiExtracted = false;
 
   final List<MedicineRowData> _medicineRows = [];
+
+  String get _allergySourceQualifier {
+    final src = widget.allergySource ?? '';
+    if (src.toLowerCase().contains('self-reported')) {
+      return 'Self-reported, unverified - confirm with patient';
+    }
+    return 'AI-extracted, unverified - confirm with patient';
+  }
 
   @override
   void initState() {
@@ -511,7 +523,7 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
                               Padding(
                                 padding: const EdgeInsets.only(bottom: 4),
                                 child: Text(
-                                  '• Possible allergy conflict: patient reported ${c.matchedAllergy} (AI-extracted, unverified - confirm with patient)',
+                                  '• Possible allergy conflict: patient reported ${c.matchedAllergy} ($_allergySourceQualifier)',
                                   style: const TextStyle(
                                     fontSize: 11,
                                     color: BaustColors.emergencyRed,
@@ -576,6 +588,10 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
       final currentDoctor = authState.userProfile;
       final doctorUid = currentDoctor?.uid ?? 'doctor_test_uid';
       final doctorName = currentDoctor?.displayName ?? 'Dr. Medical Officer';
+      final doctorDesignation =
+          (currentDoctor?.designation?.trim().isNotEmpty == true)
+              ? currentDoctor!.designation!.trim()
+              : 'Medical Officer';
 
       final items = _medicineRows.map((r) {
         return PrescriptionItem(
@@ -596,7 +612,7 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
         studentName: widget.studentName,
         doctorUid: doctorUid,
         doctorName: doctorName,
-        doctorDesignation: 'Senior Medical Officer',
+        doctorDesignation: doctorDesignation,
         diagnosis: _diagnosisController.text.trim(),
         items: items,
         advice: _adviceController.text.trim().isNotEmpty ? _adviceController.text.trim() : null,
@@ -609,13 +625,13 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
       if (widget.onIssuePrescriptionOverride != null) {
         await widget.onIssuePrescriptionOverride!(prescription);
       } else {
-        // Live Firestore writes
+        // Atomic Firestore batch write: prescription + audit trail access_logs
         final firestore = FirebaseFirestore.instance;
-        final docRef = firestore.collection('prescriptions').doc();
-        await docRef.set(prescription.toFirestoreMap());
-
-        // Audit Trail access_logs
-        await firestore.collection('access_logs').add({
+        final batch = firestore.batch();
+        final rxRef = firestore.collection('prescriptions').doc();
+        final logRef = firestore.collection('access_logs').doc();
+        batch.set(rxRef, prescription.toFirestoreMap());
+        batch.set(logRef, {
           'doctorUid': doctorUid,
           'doctorName': doctorName,
           'studentUid': widget.studentUid,
@@ -623,6 +639,7 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
           'action': 'create_prescription',
           'createdAt': FieldValue.serverTimestamp(),
         });
+        await batch.commit();
       }
 
       if (mounted) {
@@ -745,18 +762,26 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                           decoration: BoxDecoration(
-                            color: Colors.amber.shade50,
+                            color: widget.isBloodGroupVerified && widget.studentBloodGroup != null
+                                ? Colors.green.shade50
+                                : Colors.amber.shade50,
                             borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: Colors.amber.shade300),
+                            border: Border.all(
+                              color: widget.isBloodGroupVerified && widget.studentBloodGroup != null
+                                  ? Colors.green.shade300
+                                  : Colors.amber.shade300,
+                            ),
                           ),
                           child: Text(
                             widget.studentBloodGroup != null
-                                ? '${widget.studentBloodGroup} • Unverified'
+                                ? '${widget.studentBloodGroup} • ${widget.isBloodGroupVerified ? "Verified" : "Unverified"}'
                                 : 'Blood Group: Unverified',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.bold,
-                              color: Colors.amber.shade900,
+                              color: widget.isBloodGroupVerified && widget.studentBloodGroup != null
+                                  ? BaustColors.successGreen
+                                  : Colors.amber.shade900,
                             ),
                           ),
                         ),
@@ -911,7 +936,7 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
                       )
                     : const Icon(Icons.document_scanner_outlined, size: 20),
                 label: Text(
-                  _isScanning ? 'Analyzing Paper Prescription with Gemini AI...' : 'Scan Paper Prescription',
+                  _isScanning ? 'Analyzing Paper Prescription with AI...' : 'Scan Paper Prescription',
                   style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
                 ),
                 onPressed: _isScanning ? null : _handleScanPrescription,
@@ -936,7 +961,7 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
                       SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'Processing handwritten / printed prescription in memory via Gemini AI...',
+                          'Processing handwritten / printed prescription in memory via AI...',
                           style: TextStyle(fontSize: 12, color: BaustColors.primaryNavy, fontWeight: FontWeight.w500),
                         ),
                       ),
@@ -1182,7 +1207,7 @@ class _NewPrescriptionScreenState extends ConsumerState<NewPrescriptionScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Possible allergy conflict: patient reported ${row.conflictResult.matchedAllergy} (AI-extracted, unverified - confirm with patient)',
+                      'Possible allergy conflict: patient reported ${row.conflictResult.matchedAllergy} ($_allergySourceQualifier)',
                       style: const TextStyle(
                         fontSize: 11,
                         color: BaustColors.emergencyRed,

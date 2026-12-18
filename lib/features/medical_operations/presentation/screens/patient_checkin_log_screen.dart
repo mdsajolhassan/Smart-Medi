@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/config/auth_config.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../controllers/patient_checkin_controller.dart';
 
@@ -25,7 +26,7 @@ class _PatientCheckInLogScreenState extends ConsumerState<PatientCheckInLogScree
     'Vitals Check',
   ];
 
-  void _showNewCheckInDialog(BuildContext context, UserProfile? currentUser) {
+  Future<void> _showNewCheckInDialog(BuildContext context, UserProfile? currentUser) async {
     final formKey = GlobalKey<FormState>();
     final idController = TextEditingController();
     final nameController = TextEditingController();
@@ -42,12 +43,15 @@ class _PatientCheckInLogScreenState extends ConsumerState<PatientCheckInLogScree
       'Other Clinical Purpose',
     ];
 
-    showModalBottomSheet(
+    final messenger = ScaffoldMessenger.of(context);
+    await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) {
-        return StatefulBuilder(
+      builder: (ctx) => ModalControllerScope(
+        controllers: [idController, nameController, notesController],
+        builder: (scopeCtx) {
+          return StatefulBuilder(
           builder: (modalContext, setModalState) {
             return Container(
               padding: EdgeInsets.only(
@@ -187,37 +191,50 @@ class _PatientCheckInLogScreenState extends ConsumerState<PatientCheckInLogScree
                             'Save to Medical Center Staff Log',
                             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                           ),
-                          onPressed: () {
+                          onPressed: () async {
                             if (formKey.currentState?.validate() ?? false) {
                               final staffName = currentUser?.displayName ?? 'Medical Staff';
                               final staffRole = currentUser?.designation ?? currentUser?.role ?? 'Staff';
-                              ref.read(patientCheckInProvider.notifier).addCheckIn(
-                                    studentId: idController.text.trim(),
-                                    studentName: nameController.text.trim(),
-                                    purpose: selectedPurpose,
-                                    recordedBy: '$staffName ($staffRole)',
-                                    notes: notesController.text.trim().isNotEmpty
-                                        ? notesController.text.trim()
-                                        : null,
-                                  );
+                              final studentName = nameController.text.trim();
+                              final studentId = idController.text.trim();
+                              try {
+                                await ref.read(patientCheckInProvider.notifier).addCheckIn(
+                                      studentId: studentId,
+                                      studentName: studentName,
+                                      purpose: selectedPurpose,
+                                      recordedBy: '$staffName ($staffRole)',
+                                      notes: notesController.text.trim().isNotEmpty
+                                          ? notesController.text.trim()
+                                          : null,
+                                    );
 
-                              Navigator.pop(modalContext);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  backgroundColor: BaustColors.successGreen,
-                                  content: Row(
-                                    children: [
-                                      const Icon(Icons.check_circle, color: Colors.white),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          'Check-In recorded for ${nameController.text.trim()} (ID: ${idController.text.trim()})',
+                                if (modalContext.mounted) {
+                                  Navigator.pop(modalContext);
+                                }
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    backgroundColor: BaustColors.successGreen,
+                                    content: Row(
+                                      children: [
+                                        const Icon(Icons.check_circle, color: Colors.white),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            'Check-In recorded for $studentName (ID: $studentId)',
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
-                                ),
-                              );
+                                );
+                              } catch (e) {
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    backgroundColor: BaustColors.emergencyRed,
+                                    content: Text('Failed to save check-in: $e'),
+                                  ),
+                                );
+                              }
                             }
                           },
                         ),
@@ -228,8 +245,9 @@ class _PatientCheckInLogScreenState extends ConsumerState<PatientCheckInLogScree
               ),
             );
           },
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -362,13 +380,16 @@ class _PatientCheckInLogScreenState extends ConsumerState<PatientCheckInLogScree
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'PATIENT VISITS & LOG TIMELINE (${filteredCheckIns.length})',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.8,
-                    color: BaustColors.textMuted,
+                Expanded(
+                  child: Text(
+                    'PATIENT VISITS & LOG TIMELINE (${filteredCheckIns.length})',
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.8,
+                      color: BaustColors.textMuted,
+                    ),
                   ),
                 ),
                 TextButton.icon(

@@ -14,15 +14,40 @@ import 'features/medical_onboarding_ai/presentation/screens/profile_setup_screen
 import 'features/medical_onboarding_ai/presentation/screens/medical_onboarding_screen.dart';
 import 'features/medical_operations/presentation/screens/doctor_dashboard_screen.dart';
 import 'features/medical_operations/presentation/screens/pharmacist_inventory_screen.dart';
+// [DEMO_MODE_START]
+import 'demo_mode/demo_config.dart';
+// [DEMO_MODE_END]
 
-class SmartMediApp extends ConsumerWidget {
+class SmartMediApp extends ConsumerStatefulWidget {
   const SmartMediApp({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<SmartMediApp> createState() => _SmartMediAppState();
+}
+
+class _SmartMediAppState extends ConsumerState<SmartMediApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+
+  @override
+  Widget build(BuildContext context) {
     final authState = ref.watch(authControllerProvider);
 
+    // Clear any pushed routes on sign-out or account switch to prevent cross-account route leaks
+    ref.listen<AuthState>(authControllerProvider, (previous, next) {
+      final signedOut = previous?.status != next.status &&
+          (next.status == AuthStatus.unauthenticated || next.status == AuthStatus.error);
+      final switchedUser = previous?.userProfile?.uid != null &&
+          next.userProfile?.uid != null &&
+          previous!.userProfile!.uid != next.userProfile!.uid;
+      if (signedOut || switchedUser) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _navigatorKey.currentState?.popUntil((route) => route.isFirst);
+        });
+      }
+    });
+
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'Smart Medi — BAUST',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
@@ -126,8 +151,16 @@ class SmartMediApp extends ConsumerWidget {
         }
 
         // Enforce Firebase Email Verification before entering main app (Google accounts are pre-verified)
-        final currentUser = FirebaseAuth.instance.currentUser;
-        if (currentUser != null && !currentUser.emailVerified) {
+        User? currentUser;
+        try {
+          currentUser = FirebaseAuth.instance.currentUser;
+        } catch (_) {
+          currentUser = null;
+        }
+        // [DEMO_MODE_START]
+        final isDemoUser = DemoConfig.kEnableDemoLogin && DemoConfig.isDemoEmail(currentUser?.email ?? user?.email);
+        // [DEMO_MODE_END]
+        if (currentUser != null && !currentUser.emailVerified && !isDemoUser) {
           return const EmailVerificationScreen();
         }
 

@@ -1,10 +1,16 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_core/firebase_core.dart';
 import '../../../../core/constants/baust_constants.dart';
 import '../../data/models/patient_checkin_model.dart';
 
 class PatientCheckInNotifier extends Notifier<List<PatientCheckIn>> {
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _subscription;
+
   FirebaseFirestore? get _firestore {
+    if (Firebase.apps.isEmpty) return null;
     try {
       return FirebaseFirestore.instance;
     } catch (_) {
@@ -14,24 +20,33 @@ class PatientCheckInNotifier extends Notifier<List<PatientCheckIn>> {
 
   @override
   List<PatientCheckIn> build() {
+    ref.onDispose(() {
+      _subscription?.cancel();
+      _subscription = null;
+    });
     _loadFromFirestore();
     return const [];
   }
 
   void _loadFromFirestore() {
-    try {
-      _firestore
-          ?.collection(FirestoreCollections.patientCheckins)
-          .orderBy('arrivalTime', descending: true)
-          .snapshots()
-          .listen((snapshot) {
+    final firestore = _firestore;
+    if (firestore == null) return;
+    _subscription?.cancel();
+    _subscription = firestore
+        .collection(FirestoreCollections.patientCheckins)
+        .orderBy('arrivalTime', descending: true)
+        .limit(100)
+        .snapshots()
+        .listen(
+      (snapshot) {
         state = snapshot.docs
             .map((doc) => PatientCheckIn.fromFirestore(doc.id, doc.data()))
             .toList();
-      });
-    } catch (_) {
-      // Non-blocking in offline / test environments
-    }
+      },
+      onError: (e) {
+        debugPrint('[PatientCheckIn] Stream error: $e');
+      },
+    );
   }
 
   Future<void> addCheckIn({
@@ -59,17 +74,22 @@ class PatientCheckInNotifier extends Notifier<List<PatientCheckIn>> {
       department: department?.trim(),
     );
 
+    final previousState = state;
     // Update state immediately for instant responsive UI
     state = [checkIn, ...state];
 
-    // Persist to Firestore if available
+    final firestore = _firestore;
+    if (firestore == null) return;
+
+    // Persist to Firestore when Firebase is active; rollback & surface failure if write fails
     try {
-      await _firestore
-          ?.collection(FirestoreCollections.patientCheckins)
+      await firestore
+          .collection(FirestoreCollections.patientCheckins)
           .doc(newId)
           .set(checkIn.toFirestore(), SetOptions(merge: true));
-    } catch (_) {
-      // Non-blocking in mock/offline test environments
+    } catch (e) {
+      state = previousState;
+      rethrow;
     }
   }
 

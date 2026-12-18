@@ -2,11 +2,14 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import '../../../../core/config/auth_config.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../emergency_sos/presentation/controllers/sos_controller.dart';
 import '../../../medical_onboarding_ai/data/services/gemini_ai_service.dart';
+import '../../../medical_operations/presentation/controllers/patient_checkin_controller.dart';
 
 class StudentIdAlreadyRegisteredException implements Exception {
   final String message;
@@ -358,43 +361,6 @@ class AuthNotifier extends Notifier<AuthState> {
             profileCompleted: true,
             onboardingStatus: 'COMPLETED',
           );
-        } else if (profile.role == 'student' && firebaseUser.email != null) {
-          try {
-            final facultySnap = await firestore
-                .collection(FirestoreCollections.faculty)
-                .where('email', isEqualTo: firebaseUser.email!.trim().toLowerCase())
-                .limit(1)
-                .get();
-            if (facultySnap.docs.isNotEmpty) {
-              final fData = facultySnap.docs.first.data();
-              final assignedRole = fData['role']?.toString() ?? 'staff';
-              final assignedDesig = fData['designation']?.toString() ?? 'Faculty Member';
-              final assignedAccess = fData['accessLevel']?.toString() ?? 'Faculty';
-              final assignedDept = fData['department']?.toString() ?? profile.department;
-              profile = profile.copyWith(
-                role: assignedRole,
-                designation: assignedDesig,
-                accessLevel: assignedAccess,
-                department: assignedDept,
-                verificationStatus: 'verified',
-                onboardingStatus: 'COMPLETED',
-                profileCompleted: true,
-              );
-              await firestore.collection(FirestoreCollections.users).doc(firebaseUser.uid).set({
-                'role': assignedRole,
-                'designation': assignedDesig,
-                'accessLevel': assignedAccess,
-                'department': assignedDept,
-                'approved': true,
-                'verificationStatus': 'verified',
-                'onboardingStatus': 'COMPLETED',
-                'profileCompleted': true,
-              }, SetOptions(merge: true));
-              debugPrint('[Auth] ✅ Upgraded provisioned account ($assignedRole): ${firebaseUser.email}');
-            }
-          } catch (e) {
-            debugPrint('[Auth] Notice checking provisioned role on login: $e');
-          }
         }
         state = AuthState(status: AuthStatus.authenticated, userProfile: profile);
 
@@ -526,11 +492,11 @@ class AuthNotifier extends Notifier<AuthState> {
   }
 
   String _resolveRoleFromEmail(String email) {
-    if (AuthConfig.isSuperAdminEmail(email) || email.toLowerCase() == 'vc@baust.edu.bd') {
+    if (AuthConfig.isSuperAdminEmail(email)) {
       return 'superadmin';
     }
     // Safety constraint: Every new account starts as role "student".
-    // Non-student roles (doctor, admin, staff) must be set server-side or via Firebase Console.
+    // Non-student roles (doctor, admin, staff) must be set server-side or via SuperAdmin approval.
     return 'student';
   }
 
@@ -1077,6 +1043,8 @@ class AuthNotifier extends Notifier<AuthState> {
           'updatedAt': FieldValue.serverTimestamp(),
           if (cleanPhone != null && cleanPhone.isNotEmpty) 'phone': cleanPhone,
         }, SetOptions(merge: true));
+      } else {
+        await donorRef.delete();
       }
 
       final updated = currentProfile.copyWith(
@@ -1146,18 +1114,14 @@ class AuthNotifier extends Notifier<AuthState> {
     final currentProfile = state.userProfile;
     if (currentProfile == null) return;
 
-    final updatedProfile = currentProfile.copyWith(
-      onboardingStatus: 'COMPLETED',
-      bloodGroup: medicalData?.bloodGroup,
-      bloodGroupSource: medicalData?.bloodGroupSource,
-      bloodGroupVerified: false,
-      isEligibleForBloodDonation: medicalData?.isEligibleForBloodDonation,
-      bloodDonationIneligibilityReason:
-          medicalData?.bloodDonationIneligibilityReason,
-    );
-    state = state.copyWith(userProfile: updatedProfile);
-
+    bool isFirebaseReady = false;
     try {
+      isFirebaseReady = Firebase.apps.isNotEmpty;
+    } catch (_) {
+      isFirebaseReady = false;
+    }
+
+    if (isFirebaseReady) {
       await Future.wait([
         // 1. Update Firestore Users collection
         firestore
@@ -1217,15 +1181,106 @@ class AuthNotifier extends Notifier<AuthState> {
                 .collection('blood_donors')
                 .doc(currentProfile.uid)
                 .set({
+              'uid': currentProfile.uid,
+              'displayName': currentProfile.displayName,
               'bloodGroup': medicalData.bloodGroup ?? 'Pending Verification',
               'bloodGroupVerified': false,
               'updatedAt': FieldValue.serverTimestamp(),
             }, SetOptions(merge: true)),
         ],
-      ]).timeout(const Duration(seconds: 10));
-    } catch (e) {
-      debugPrint('Firestore update notice during onboarding completion: $e');
+      ]).timeout(const Duration(seconds: 12));
     }
+
+    final updatedProfile = currentProfile.copyWith(
+      onboardingStatus: 'COMPLETED',
+      bloodGroup: medicalData?.bloodGroup,
+      bloodGroupSource: medicalData?.bloodGroupSource,
+      bloodGroupVerified: false,
+      isEligibleForBloodDonation: medicalData?.isEligibleForBloodDonation,
+      bloodDonationIneligibilityReason:
+          medicalData?.bloodDonationIneligibilityReason,
+    );
+    state = state.copyWith(userProfile: updatedProfile);
+  }
+
+  /// Self-reported manual medical history entry (blood group, allergies, chronic conditions, medications)
+  /// Always marked with "Self-reported, unverified" and bloodGroupVerified: false
+  Future<void> saveManualMedicalHistory({
+    required String bloodGroup,
+    required List<String> knownAllergies,
+    required List<String> chronicConditions,
+    required List<String> currentMedications,
+  }) async {
+    final currentProfile = state.userProfile;
+    if (currentProfile == null) return;
+
+    final String uid = currentProfile.uid;
+
+    // 1. Users collection
+    await firestore.collection(FirestoreCollections.users).doc(uid).set({
+      'bloodGroup': bloodGroup,
+      'bloodGroupSource': 'Self-reported, unverified',
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+
+    // 2. Medical histories collection
+    final historyDocRef = firestore.collection('medical_histories').doc(uid);
+    final historyDocSnap = await historyDocRef.get();
+    final existingSummary = historyDocSnap.data()?['clinicalSummary']?.toString().trim() ?? '';
+
+    final Map<String, dynamic> historyPayload = {
+      'studentId': uid,
+      'bloodGroup': bloodGroup,
+      'bloodGroupSource': 'Self-reported, unverified',
+      'knownAllergies': knownAllergies,
+      'historicalProblems': chronicConditions,
+      'activeIssues': currentMedications,
+      if (existingSummary.isEmpty)
+        'clinicalSummary': 'Self-reported medical history by student.',
+      'updatedAt': FieldValue.serverTimestamp(),
+    };
+
+    if (!historyDocSnap.exists) {
+      historyPayload['bloodGroupVerified'] = false;
+    }
+
+    await historyDocRef.set(historyPayload, SetOptions(merge: true));
+
+    // 3. Students collection
+    final studentDocRef = firestore.collection(FirestoreCollections.students).doc(uid);
+    final studentDocSnap = await studentDocRef.get();
+
+    final Map<String, dynamic> studentPayload = {
+      'bloodGroup': bloodGroup,
+      'bloodGroupSource': 'Self-reported, unverified',
+      'criticalFlags': knownAllergies,
+      'updatedAt': FieldValue.serverTimestamp(),
+    };
+
+    if (!studentDocSnap.exists) {
+      studentPayload['bloodGroupVerified'] = false;
+    }
+
+    await studentDocRef.set(studentPayload, SetOptions(merge: true));
+
+    // 4. Blood donors collection (if enrolled as donor)
+    if (currentProfile.isWillingToDonateBlood) {
+      final donorDocRef = firestore.collection('blood_donors').doc(uid);
+      await donorDocRef.set({
+        'uid': uid,
+        'displayName': currentProfile.displayName,
+        'bloodGroup': bloodGroup,
+        'bloodGroupVerified': false,
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    }
+
+    final updatedProfile = currentProfile.copyWith(
+      bloodGroup: bloodGroup,
+      bloodGroupSource: 'Self-reported, unverified',
+      bloodGroupVerified: false,
+    );
+    state = state.copyWith(userProfile: updatedProfile);
   }
 
   /// Helper to test and demonstrate any RBAC role
@@ -1306,11 +1361,23 @@ class AuthNotifier extends Notifier<AuthState> {
     state = AuthState(status: AuthStatus.authenticated, userProfile: profile);
   }
 
+  // [DEMO_MODE_START]
+  /// Sets demo authenticated user profile directly into application state
+  void setDemoAuthenticatedProfile(UserProfile profile) {
+    state = AuthState(status: AuthStatus.authenticated, userProfile: profile);
+  }
+  // [DEMO_MODE_END]
+
   // Sign Out
   Future<void> signOut() async {
+    _inFlightProfileUid = null;
     state = state.copyWith(status: AuthStatus.loading);
     try {
       await auth.signOut();
+    } catch (_) {}
+    try {
+      ref.invalidate(sosControllerProvider);
+      ref.invalidate(patientCheckInProvider);
     } catch (_) {}
     state = const AuthState(status: AuthStatus.unauthenticated);
   }

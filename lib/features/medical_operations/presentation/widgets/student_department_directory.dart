@@ -108,54 +108,44 @@ class _StudentDepartmentDirectoryState extends State<StudentDepartmentDirectory>
       return _buildGroupedAccordions([]);
     }
 
-    // 3. Live Firestore stream: fetch users where role == 'student'
+    // 3. Live Firestore stream: query 'students' collection directly (permitted for Doctors/Admins/Pharmacists)
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: db.collection('users').where('role', isEqualTo: 'student').snapshots(),
-      builder: (context, usersSnapshot) {
-        if (usersSnapshot.hasError) {
-          // Fallback query to 'students' collection if users query has permission issues
-          return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-            stream: db.collection('students').snapshots(),
-            builder: (ctx, studentsSnapshot) {
-              if (studentsSnapshot.connectionState == ConnectionState.waiting) {
-                return _buildShimmerSkeleton();
-              }
-              final docs = studentsSnapshot.data?.docs ?? [];
-              final list = docs.map((d) {
-                final data = Map<String, dynamic>.from(d.data());
-                data['uid'] = data['uid'] ?? d.id;
-                return data;
-              }).toList();
-              return _buildGroupedAccordions(list);
-            },
+      stream: db.collection('students').limit(200).snapshots(),
+      builder: (context, studentsSnapshot) {
+        if (studentsSnapshot.hasError) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.error_outline,
+                    color: BaustColors.emergencyRed,
+                    size: 40,
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Unable to load student directory. Check permissions or network and try again.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: BaustColors.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           );
         }
 
-        if (usersSnapshot.connectionState == ConnectionState.waiting) {
+        if (studentsSnapshot.connectionState == ConnectionState.waiting &&
+            !studentsSnapshot.hasData) {
           return _buildShimmerSkeleton();
         }
 
-        final userDocs = usersSnapshot.data?.docs ?? [];
-        if (userDocs.isEmpty) {
-          // Check 'students' collection as fallback
-          return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-            stream: db.collection('students').snapshots(),
-            builder: (ctx, altSnapshot) {
-              if (altSnapshot.connectionState == ConnectionState.waiting) {
-                return _buildShimmerSkeleton();
-              }
-              final docs = altSnapshot.data?.docs ?? [];
-              final list = docs.map((d) {
-                final data = Map<String, dynamic>.from(d.data());
-                data['uid'] = data['uid'] ?? d.id;
-                return data;
-              }).toList();
-              return _buildGroupedAccordions(list);
-            },
-          );
-        }
-
-        final studentList = userDocs.map((d) {
+        final docs = studentsSnapshot.data?.docs ?? [];
+        final studentList = docs.map((d) {
           final data = Map<String, dynamic>.from(d.data());
           data['uid'] = data['uid'] ?? d.id;
           return data;

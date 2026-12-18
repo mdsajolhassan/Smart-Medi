@@ -1,10 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/widgets/modal_controller_scope.dart';
 import '../controllers/auth_controller.dart';
 import 'signup_screen.dart';
 import '../../../blood_bank/presentation/screens/blood_donor_directory.dart';
 import '../../../medical_onboarding_ai/presentation/screens/medical_onboarding_screen.dart';
+// [DEMO_MODE_START]
+import '../../../../demo_mode/demo_config.dart';
+import '../../../../demo_mode/demo_login_section.dart';
+// [DEMO_MODE_END]
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -84,62 +89,66 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     }
   }
 
-  void _showForgotPasswordDialog() {
+  Future<void> _showForgotPasswordDialog() async {
     final resetEmailController = TextEditingController(text: _studentIdController.text);
-    showDialog(
+    final messenger = ScaffoldMessenger.of(context);
+    await showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Reset Password', style: TextStyle(fontWeight: FontWeight.bold)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Enter your Student ID or institutional email to receive a password reset link.',
-              style: TextStyle(fontSize: 13, color: BaustColors.textMuted),
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: resetEmailController,
-              decoration: const InputDecoration(
-                labelText: 'Student ID or Email',
-                hintText: 'e.g. Student ID',
-                prefixIcon: Icon(Icons.email_outlined, color: BaustColors.primaryNavy),
+      builder: (ctx) => ModalControllerScope(
+        controllers: [resetEmailController],
+        builder: (scopeCtx) => AlertDialog(
+          title: const Text('Reset Password', style: TextStyle(fontWeight: FontWeight.bold)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Enter your Student ID or institutional email to receive a password reset link.',
+                style: TextStyle(fontSize: 13, color: BaustColors.textMuted),
               ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: resetEmailController,
+                decoration: const InputDecoration(
+                  labelText: 'Student ID or Email',
+                  hintText: 'e.g. Student ID',
+                  prefixIcon: Icon(Icons.email_outlined, color: BaustColors.primaryNavy),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel', style: TextStyle(color: BaustColors.textMuted)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: BaustColors.primaryNavy,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final email = resetEmailController.text.trim();
+                if (email.isNotEmpty) {
+                  Navigator.pop(ctx);
+                  final sent = await ref.read(authControllerProvider.notifier).sendPasswordReset(email);
+                  if (!mounted) return;
+                  messenger.showSnackBar(
+                    SnackBar(
+                      backgroundColor: sent ? BaustColors.successGreen : BaustColors.emergencyRed,
+                      content: Text(
+                        sent
+                            ? 'Password reset link sent to your registered institutional email.'
+                            : 'Failed to dispatch reset link. Please check the ID/Email.',
+                      ),
+                    ),
+                  );
+                }
+              },
+              child: const Text('Send Reset Link'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel', style: TextStyle(color: BaustColors.textMuted)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: BaustColors.primaryNavy,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () async {
-              final email = resetEmailController.text.trim();
-              if (email.isNotEmpty) {
-                Navigator.pop(ctx);
-                final sent = await ref.read(authControllerProvider.notifier).sendPasswordReset(email);
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    backgroundColor: sent ? BaustColors.successGreen : BaustColors.emergencyRed,
-                    content: Text(
-                      sent
-                          ? 'Password reset link sent to your registered institutional email.'
-                          : 'Failed to dispatch reset link. Please check the ID/Email.',
-                    ),
-                  ),
-                );
-              }
-            },
-            child: const Text('Send Reset Link'),
-          ),
-        ],
       ),
     );
   }
@@ -262,15 +271,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
                         const SizedBox(height: 20),
 
-                        // TabBar Views
+                        // TabBar Views (each tab scrollable so validation messages never overflow fixed box)
                         SizedBox(
-                          height: 405,
+                          height: 430,
                           child: TabBarView(
                             controller: _tabController,
                             children: [
                               // 1. Student Login Form
-                              Form(
-                                key: _formKeyStudent,
+                              SingleChildScrollView(
+                                child: Form(
+                                  key: _formKeyStudent,
                                 child: Column(
                                   children: [
                                     TextFormField(
@@ -435,8 +445,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                                     const SizedBox(height: 12),
 
                                     // Don't have an account? Sign Up Row
-                                    Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
+                                    Wrap(
+                                      alignment: WrapAlignment.center,
+                                      crossAxisAlignment: WrapCrossAlignment.center,
                                       children: [
                                         const Text(
                                           "Don't have an account?",
@@ -472,10 +483,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                                   ],
                                 ),
                               ),
+                              ),
 
                               // 2. Staff / Faculty Form
-                              Form(
-                                key: _formKeyStaff,
+                              SingleChildScrollView(
+                                child: Form(
+                                  key: _formKeyStaff,
                                 child: Column(
                                   children: [
                                     TextFormField(
@@ -568,6 +581,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                                   ],
                                 ),
                               ),
+                              ),
                             ],
                           ),
                         ),
@@ -575,6 +589,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                     ),
                   ),
                 ),
+
+                // [DEMO_MODE_START]
+                if (DemoConfig.kEnableDemoLogin) const DemoLoginSection(),
+                // [DEMO_MODE_END]
 
                 // Sandbox Demo: strictly gated behind SHOW_DEV_SANDBOX (hidden in default builds)
                 if (const bool.fromEnvironment('SHOW_DEV_SANDBOX', defaultValue: false)) ...[
@@ -681,12 +699,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                   children: [
                     const Icon(Icons.shield_outlined, size: 14, color: BaustColors.textMuted),
                     const SizedBox(width: 4),
-                    Text(
-                      'Bangladesh Army University of Science & Technology',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: Colors.grey.shade600,
-                        fontWeight: FontWeight.w500,
+                    Flexible(
+                      child: Text(
+                        'Bangladesh Army University of Science & Technology',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.grey.shade600,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
                   ],

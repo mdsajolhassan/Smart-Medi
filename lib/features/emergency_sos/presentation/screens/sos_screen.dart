@@ -70,8 +70,18 @@ class _SosScreenState extends ConsumerState<SosScreen>
     String? studentRoll,
     String? department,
   }) {
-    final finalIssue = (_selectedSymptom == 'Other Critical Emergency' &&
-            _customEmergencyController.text.trim().isNotEmpty)
+    if (_selectedSymptom == 'Other Critical Emergency' &&
+        _customEmergencyController.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: BaustColors.emergencyRed,
+          content: Text('Please specify the critical emergency condition before dispatching.'),
+        ),
+      );
+      return;
+    }
+
+    final finalIssue = _selectedSymptom == 'Other Critical Emergency'
         ? 'Other Critical Emergency: ${_customEmergencyController.text.trim()}'
         : _selectedSymptom;
 
@@ -129,6 +139,7 @@ class _SosScreenState extends ConsumerState<SosScreen>
     final sosState = ref.watch(sosControllerProvider);
 
     ref.listen<SosState>(sosControllerProvider, (previous, next) {
+      if (previous?.status == next.status) return;
       if (next.status == SosStatus.triggered) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -138,8 +149,12 @@ class _SosScreenState extends ConsumerState<SosScreen>
                 const Icon(Icons.check_circle, color: Colors.white),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    'Emergency SOS Dispatched! Alert ID: ${next.activeAlertId?.substring(0, 8)}...',
+                  child: Builder(
+                    builder: (_) {
+                      final id = next.activeAlertId;
+                      final displayId = (id != null && id.length > 8) ? '${id.substring(0, 8)}...' : (id ?? '');
+                      return Text('Emergency SOS Dispatched! Alert ID: $displayId');
+                    },
                   ),
                 ),
               ],
@@ -374,20 +389,25 @@ class _SosScreenState extends ConsumerState<SosScreen>
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Row(
-                        children: [
-                          const Icon(Icons.location_on, color: BaustColors.emergencyRed, size: 20),
-                          const SizedBox(width: 6),
-                          Text(
-                            'DISPATCH LOCATION (PROFILE RECORD)',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 0.8,
-                              color: Colors.grey.shade700,
+                      Expanded(
+                        child: Row(
+                          children: [
+                            const Icon(Icons.location_on, color: BaustColors.emergencyRed, size: 20),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'DISPATCH LOCATION (PROFILE RECORD)',
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 0.8,
+                                  color: Colors.grey.shade700,
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                       if (widget.onNavigateToProfile != null)
                         TextButton.icon(
@@ -558,6 +578,7 @@ class _SosScreenState extends ConsumerState<SosScreen>
 
             DropdownButtonFormField<String>(
               initialValue: _selectedSymptom,
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: 'Primary Symptom / Category',
                 prefixIcon: Icon(Icons.emergency, color: BaustColors.emergencyRed),
@@ -565,7 +586,11 @@ class _SosScreenState extends ConsumerState<SosScreen>
               items: _symptomCategories.map((symptom) {
                 return DropdownMenuItem<String>(
                   value: symptom,
-                  child: Text(symptom, style: const TextStyle(fontSize: 13)),
+                  child: Text(
+                    symptom,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13),
+                  ),
                 );
               }).toList(),
               onChanged: (val) {

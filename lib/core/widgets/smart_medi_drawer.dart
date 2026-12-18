@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../config/auth_config.dart';
@@ -410,7 +411,7 @@ class SmartMediDrawer extends ConsumerWidget {
                       context,
                       icon: Icons.admin_panel_settings_outlined,
                       title: 'Super Admin Control Center',
-                      subtitle: 'Account approvals, logs & test tools',
+                      subtitle: 'Account approvals, logs & system hierarchy',
                       titleColor: const Color(0xFFD97706),
                       onTap: () {
                         Navigator.pop(context);
@@ -420,16 +421,17 @@ class SmartMediDrawer extends ConsumerWidget {
                         );
                       },
                     ),
-                    _buildNavTile(
-                      context,
-                      icon: Icons.switch_account_outlined,
-                      title: 'Switch Role / Test View',
-                      subtitle: 'Simulate any university portal',
-                      onTap: () {
-                        Navigator.pop(context);
-                        _showRoleSwitcherDialog(context, ref);
-                      },
-                    ),
+                    if (kDebugMode || const bool.fromEnvironment('SHOW_DEV_SANDBOX', defaultValue: false))
+                      _buildNavTile(
+                        context,
+                        icon: Icons.switch_account_outlined,
+                        title: 'Switch Role / Test View',
+                        subtitle: 'Simulate any university portal',
+                        onTap: () {
+                          Navigator.pop(context);
+                          _showRoleSwitcherDialog(context, ref);
+                        },
+                      ),
                     const Divider(height: 24, thickness: 1),
                   ],
 

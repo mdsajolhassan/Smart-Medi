@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import '../../../../core/constants/baust_constants.dart';
 
 // UI State for the SOS workflow
@@ -34,13 +35,13 @@ class SosState {
 
 // Modern Riverpod 3.x Notifier
 class SosNotifier extends Notifier<SosState> {
-  late final FirebaseFirestore _firestore;
-  late final FirebaseAuth _auth;
+  FirebaseFirestore? get _firestore =>
+      Firebase.apps.isNotEmpty ? FirebaseFirestore.instance : null;
+  FirebaseAuth? get _auth =>
+      Firebase.apps.isNotEmpty ? FirebaseAuth.instance : null;
 
   @override
   SosState build() {
-    _firestore = FirebaseFirestore.instance;
-    _auth = FirebaseAuth.instance;
     return SosState.initial();
   }
 
@@ -56,14 +57,32 @@ class SosNotifier extends Notifier<SosState> {
     state = state.copyWith(status: SosStatus.triggering, errorMessage: null);
 
     try {
-      final user = _auth.currentUser;
-      final studentUid = user?.uid ?? 'guest_student_${DateTime.now().millisecondsSinceEpoch}';
-      final studentEmail = user?.email ?? 'unauthenticated_user@baust.edu.bd';
+      final firestore = _firestore;
+      final auth = _auth;
+      if (firestore == null || auth == null) {
+        state = state.copyWith(
+          status: SosStatus.failed,
+          errorMessage: 'Emergency service is not initialized.',
+        );
+        return;
+      }
+
+      final user = auth.currentUser;
+      if (user == null) {
+        state = state.copyWith(
+          status: SosStatus.failed,
+          errorMessage:
+              'Please sign in with your BAUST account to dispatch an SOS alert.',
+        );
+        return;
+      }
+      final studentUid = user.uid;
+      final studentEmail = user.email ?? '';
 
       // 1. Fetch denormalized student profile details if available
       String effectiveStudentName = (studentName != null && studentName.trim().isNotEmpty)
           ? studentName.trim()
-          : (user?.displayName ?? 'Student (${user?.phoneNumber ?? "Emergency Caller"})');
+          : (user.displayName ?? 'Student (${user.phoneNumber ?? "Emergency Caller"})');
       String effectiveStudentRoll = (studentRoll != null && studentRoll.trim().isNotEmpty)
           ? studentRoll.trim()
           : 'N/A';
@@ -74,7 +93,7 @@ class SosNotifier extends Notifier<SosState> {
       List<String> criticalFlags = [];
 
       try {
-        final studentDoc = await _firestore
+        final studentDoc = await firestore
             .collection(FirestoreCollections.students)
             .doc(studentUid)
             .get();
@@ -91,7 +110,7 @@ class SosNotifier extends Notifier<SosState> {
           criticalFlags = List<String>.from(data['criticalFlags'] ?? []);
         }
 
-        final userDoc = await _firestore
+        final userDoc = await firestore
             .collection(FirestoreCollections.users)
             .doc(studentUid)
             .get();
@@ -115,7 +134,7 @@ class SosNotifier extends Notifier<SosState> {
       // Fetch emergency contact snapshot so doctors receive contact info without needing read access to emergency_contacts
       Map<String, dynamic>? emergencyContactSnapshot;
       try {
-        final contactDoc = await _firestore
+        final contactDoc = await firestore
             .collection('emergency_contacts')
             .doc(studentUid)
             .get();
@@ -132,7 +151,7 @@ class SosNotifier extends Notifier<SosState> {
       }
 
       // 2. Create high-priority document in emergency_alerts
-      final alertDocRef = _firestore.collection(FirestoreCollections.emergencyAlerts).doc();
+      final alertDocRef = firestore.collection(FirestoreCollections.emergencyAlerts).doc();
 
       final payload = {
         'alertId': alertDocRef.id,

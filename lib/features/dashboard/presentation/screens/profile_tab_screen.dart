@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/config/auth_config.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../admin_portal/presentation/screens/superadmin_dashboard.dart';
 import '../../../advisor_portal/presentation/screens/staff_dashboard_screen.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../medical_operations/presentation/screens/doctor_dashboard_screen.dart';
 import '../../../medical_operations/presentation/screens/pharmacist_inventory_screen.dart';
+import '../widgets/manual_medical_history_modal.dart';
 
 class ProfileTabScreen extends ConsumerStatefulWidget {
   const ProfileTabScreen({super.key});
@@ -15,7 +18,7 @@ class ProfileTabScreen extends ConsumerStatefulWidget {
 }
 
 class _ProfileTabScreenState extends ConsumerState<ProfileTabScreen> {
-  void _openEditProfileModal(UserProfile user) {
+  Future<void> _openEditProfileModal(UserProfile user) async {
     final formKey = GlobalKey<FormState>();
     final roomController = TextEditingController(text: user.effectiveRoomNumber);
     final upazilaController = TextEditingController(text: user.upazila ?? '');
@@ -32,15 +35,23 @@ class _ProfileTabScreenState extends ConsumerState<ProfileTabScreen> {
             : BaustHalls.residentialHalls.first);
     bool isWillingToDonate = user.isWillingToDonateBlood;
     bool isSaving = false;
+    final messenger = ScaffoldMessenger.of(context);
 
-    showModalBottomSheet(
+    await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => StatefulBuilder(
+      builder: (ctx) => ModalControllerScope(
+        controllers: [
+          roomController,
+          upazilaController,
+          detailedAddressController,
+          phoneController,
+        ],
+        builder: (scopeCtx) => StatefulBuilder(
         builder: (context, setModalState) => Padding(
           padding: EdgeInsets.only(
             left: 24,
@@ -279,6 +290,13 @@ class _ProfileTabScreenState extends ConsumerState<ProfileTabScreen> {
                       hintText: '01712345678',
                       prefixIcon: Icon(Icons.phone_outlined, color: BaustColors.primaryArmyGreen),
                     ),
+                    validator: (v) {
+                      if (v == null || v.trim().isEmpty) return null;
+                      if (!AuthConfig.isValidPhone(v.trim())) {
+                        return 'Enter valid BD phone number (e.g. 01712345678)';
+                      }
+                      return null;
+                    },
                   ),
                   const SizedBox(height: 14),
 
@@ -332,22 +350,22 @@ class _ProfileTabScreenState extends ConsumerState<ProfileTabScreen> {
                                     );
                                 if (ctx.mounted) {
                                   Navigator.pop(ctx);
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      backgroundColor: BaustColors.successGreen,
-                                      content: Row(
-                                        children: [
-                                          Icon(Icons.check_circle, color: Colors.white),
-                                          SizedBox(width: 8),
-                                          Text('Profile and location successfully updated!'),
-                                        ],
-                                      ),
-                                    ),
-                                  );
                                 }
+                                messenger.showSnackBar(
+                                  const SnackBar(
+                                    backgroundColor: BaustColors.successGreen,
+                                    content: Row(
+                                      children: [
+                                        Icon(Icons.check_circle, color: Colors.white),
+                                        SizedBox(width: 8),
+                                        Text('Profile and location successfully updated!'),
+                                      ],
+                                    ),
+                                  ),
+                                );
                               } catch (e) {
                                 if (ctx.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
+                                  messenger.showSnackBar(
                                     SnackBar(
                                       backgroundColor: BaustColors.emergencyRed,
                                       content: Text('Failed to update profile: $e'),
@@ -367,6 +385,7 @@ class _ProfileTabScreenState extends ConsumerState<ProfileTabScreen> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -506,22 +525,27 @@ class _ProfileTabScreenState extends ConsumerState<ProfileTabScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.location_on, color: BaustColors.emergencyRed, size: 20),
-                        const SizedBox(width: 8),
-                        Text(
-                          user.isResidential
-                              ? 'RESIDENTIAL EMERGENCY LOCATION'
-                              : 'NON-RESIDENTIAL EMERGENCY ADDRESS',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 0.8,
-                            color: BaustColors.textMuted,
+                    Expanded(
+                      child: Row(
+                        children: [
+                          const Icon(Icons.location_on, color: BaustColors.emergencyRed, size: 20),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              user.isResidential
+                                  ? 'RESIDENTIAL EMERGENCY LOCATION'
+                                  : 'NON-RESIDENTIAL EMERGENCY ADDRESS',
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 0.8,
+                                color: BaustColors.textMuted,
+                              ),
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                     TextButton.icon(
                       onPressed: () => _openEditProfileModal(user),
@@ -665,6 +689,27 @@ class _ProfileTabScreenState extends ConsumerState<ProfileTabScreen> {
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: BaustColors.primaryArmyGreen,
+                    side: const BorderSide(color: BaustColors.primaryArmyGreen),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    minimumSize: const Size(double.infinity, 38),
+                  ),
+                  icon: const Icon(Icons.edit_note, size: 18),
+                  label: const Text(
+                    'Self-Report Medical History & Blood Group',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  ),
+                  onPressed: () {
+                    showManualMedicalHistoryModal(
+                      context: context,
+                      ref: ref,
+                      user: user,
+                    );
+                  },
                 ),
               ],
             ),

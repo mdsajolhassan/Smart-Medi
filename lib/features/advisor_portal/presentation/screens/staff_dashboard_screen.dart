@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
@@ -318,45 +319,66 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Icon(
-                    isExecutive ? Icons.military_tech : Icons.security,
-                    color: Colors.amberAccent,
-                    size: 20,
+              Expanded(
+                child: Row(
+                  children: [
+                    Icon(
+                      isExecutive ? Icons.military_tech : Icons.security,
+                      color: Colors.amberAccent,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    const Flexible(
+                      child: Text(
+                        'Active RBAC Governance Tier:',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (kDebugMode || const bool.fromEnvironment('SHOW_DEV_SANDBOX', defaultValue: false))
+                DropdownButton<String>(
+                  value: _activeHierarchyTier,
+                  dropdownColor: const Color(0xFF1E293B),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
                   ),
-                  const SizedBox(width: 8),
-                  const Text(
-                    'Active RBAC Governance Tier:',
-                    style: TextStyle(
-                      color: Colors.white70,
+                  underline: const SizedBox.shrink(),
+                  icon: const Icon(Icons.arrow_drop_down, color: Colors.amberAccent),
+                  items: const [
+                    DropdownMenuItem(value: 'VC / Proctor', child: Text('VC / Proctor (University)')),
+                    DropdownMenuItem(value: 'Head of Department', child: Text('Head of Department')),
+                    DropdownMenuItem(value: 'Batch Coordinator', child: Text('Batch Coordinator')),
+                    DropdownMenuItem(value: 'Advisor', child: Text('Advisor (Guide Teacher)')),
+                  ],
+                  onChanged: (val) {
+                    if (val != null) setState(() => _activeHierarchyTier = val);
+                  },
+                )
+              else
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    _activeHierarchyTier,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
                       fontSize: 12,
-                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                ],
-              ),
-              // Interactive Tier Selector Dropdown (Allows demo testing all 4 roles)
-              DropdownButton<String>(
-                value: _activeHierarchyTier,
-                dropdownColor: const Color(0xFF1E293B),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12,
                 ),
-                underline: const SizedBox.shrink(),
-                icon: const Icon(Icons.arrow_drop_down, color: Colors.amberAccent),
-                items: const [
-                  DropdownMenuItem(value: 'VC / Proctor', child: Text('VC / Proctor (University)')),
-                  DropdownMenuItem(value: 'Head of Department', child: Text('Head of Department')),
-                  DropdownMenuItem(value: 'Batch Coordinator', child: Text('Batch Coordinator')),
-                  DropdownMenuItem(value: 'Advisor', child: Text('Advisor (Guide Teacher)')),
-                ],
-                onChanged: (val) {
-                  if (val != null) setState(() => _activeHierarchyTier = val);
-                },
-              ),
             ],
           ),
           const SizedBox(height: 6),
@@ -591,16 +613,22 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
               children: [
                 const Icon(Icons.apartment, size: 15, color: BaustColors.textMuted),
                 const SizedBox(width: 4),
-                Text(
-                  '${student['hall']}, Room ${student['room']}',
-                  style: const TextStyle(fontSize: 12),
+                Expanded(
+                  child: Text(
+                    '${student['hall']}, Room ${student['room']}',
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12),
+                  ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 const Icon(Icons.co_present, size: 15, color: BaustColors.textMuted),
                 const SizedBox(width: 4),
-                Text(
-                  'Advisor: ${student['advisor']}',
-                  style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+                Flexible(
+                  child: Text(
+                    'Advisor: ${student['advisor']}',
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+                  ),
                 ),
               ],
             ),

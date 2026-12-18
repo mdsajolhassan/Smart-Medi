@@ -160,6 +160,9 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
                             if (val == null || val.trim().isEmpty) {
                               return 'Please enter your Student Roll';
                             }
+                            if (!AuthConfig.isValidStudentId(val.trim())) {
+                              return 'Student ID must be 6-20 numeric digits';
+                            }
                             return null;
                           },
                           onChanged: (val) {

@@ -5,6 +5,16 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import '../models/prescription_model.dart';
 
+/// Formats doctor names without duplicating the "Dr." salutation prefix.
+String formatPrescriptionDoctorName(String rawName) {
+  final trimmed = rawName.trim();
+  if (trimmed.isEmpty) return 'Dr. Medical Officer';
+  if (RegExp(r'^dr\.?\s', caseSensitive: false).hasMatch(trimmed)) {
+    return trimmed;
+  }
+  return 'Dr. $trimmed';
+}
+
 class PrescriptionPdfService {
   static Future<Uint8List> generatePdf(PrescriptionModel rx) async {
     final pdf = pw.Document();
@@ -344,7 +354,7 @@ class PrescriptionPdfService {
                           crossAxisAlignment: pw.CrossAxisAlignment.end,
                           children: [
                             pw.Text(
-                              'Dr. ${rx.doctorName}',
+                              formatPrescriptionDoctorName(rx.doctorName),
                               style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold),
                             ),
                             pw.Text(

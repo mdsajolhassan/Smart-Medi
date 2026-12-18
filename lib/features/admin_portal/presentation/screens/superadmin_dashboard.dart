@@ -1,14 +1,20 @@
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/config/auth_config.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../../core/widgets/smart_medi_drawer.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../medical_operations/presentation/screens/doctor_dashboard_screen.dart';
 import '../../../medical_operations/presentation/screens/patient_checkin_log_screen.dart';
 import '../../../medical_operations/presentation/screens/pharmacist_inventory_screen.dart';
+// [DEMO_MODE_START]
+import '../../../../demo_mode/demo_config.dart';
+// [DEMO_MODE_END]
 
 class SuperAdminDashboard extends ConsumerStatefulWidget {
   const SuperAdminDashboard({super.key});
@@ -18,6 +24,9 @@ class SuperAdminDashboard extends ConsumerStatefulWidget {
 }
 
 class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
+  static const bool _showDevTools =
+      kDebugMode || bool.fromEnvironment('SHOW_DEV_SANDBOX', defaultValue: false);
+
   // Pre-populated real faculty items with Firestore sync capability
   final List<Map<String, String?>> _provisionedFaculty = List.from(BaustSeedData.initialFaculty);
   String _selectedFilter = 'All';
@@ -109,21 +118,23 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
     super.initState();
     _systemAccounts = List.from(_initialSystemAccounts);
 
-    // Initial simulated active SOS from student Sajol Hassan for instant testing
-    _activeEmergencyAlerts.add({
-      'alertId': 'sos_init_sajol',
-      'studentName': 'MD. Sajol Hassan',
-      'studentRoll': '0802420205101137',
-      'department': 'Dept of CSE',
-      'hall': 'Shaheed Dr. Zikrul Haque Hall (SDZHH)',
-      'room': '402-B',
-      'symptom': 'Acute Chest Pain / Respiratory Distress',
-      'blood': 'B+',
-      'time': 'Just now',
-      'status': 'TRIGGERED',
-      'emergencyContact': 'Campus Emergency Roster',
-      'criticalFlags': ['Asthma History', 'Penicillin Allergy'],
-    });
+    if (_showDevTools) {
+      // Initial simulated active SOS for debug/sandbox testing only
+      _activeEmergencyAlerts.add({
+        'alertId': 'sos_init_sajol',
+        'studentName': 'MD. Sajol Hassan',
+        'studentRoll': '0802420205101137',
+        'department': 'Dept of CSE',
+        'hall': 'Shaheed Dr. Zikrul Haque Hall (SDZHH)',
+        'room': '402-B',
+        'symptom': 'Acute Chest Pain / Respiratory Distress',
+        'blood': 'B+',
+        'time': 'Just now',
+        'status': 'TRIGGERED',
+        'emergencyContact': 'Campus Emergency Roster',
+        'criticalFlags': ['Asthma History', 'Penicillin Allergy'],
+      });
+    }
 
     _listenToEmergencyAlerts();
     _listenToFaculty();
@@ -138,10 +149,12 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
   }
 
   void _listenToEmergencyAlerts() {
+    if (Firebase.apps.isEmpty) return;
     try {
       _sosSubscription = FirebaseFirestore.instance
           .collection(FirestoreCollections.emergencyAlerts)
           .orderBy('triggeredAt', descending: true)
+          .limit(50)
           .snapshots()
           .listen((snapshot) {
         final List<Map<String, dynamic>> liveAlerts = [];
@@ -149,6 +162,10 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
           final data = doc.data();
           final status = (data['status'] ?? 'TRIGGERED').toString();
           if (status != 'RESOLVED') {
+            final flags = List<String>.from(data['criticalFlags'] ?? []);
+            final badgeValue = (data['bloodGroup'] ??
+                    (flags.isNotEmpty ? 'ALERT' : 'EMERGENCY'))
+                .toString();
             liveAlerts.add({
               'alertId': data['alertId'] ?? doc.id,
               'studentName': data['studentName'] ?? 'Unknown Student',
@@ -157,22 +174,24 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
               'hall': data['hall'] ?? 'Campus Area',
               'room': data['roomNumber'] ?? 'N/A',
               'symptom': data['symptomCategory'] ?? 'Critical Emergency',
-              'blood': 'B+',
+              'blood': badgeValue,
               'time': 'Active',
               'status': status,
               'emergencyContact': data['emergencyContact'],
-              'criticalFlags': List<String>.from(data['criticalFlags'] ?? []),
+              'criticalFlags': flags,
             });
           }
         }
 
-        if (mounted && liveAlerts.isNotEmpty) {
+        if (mounted) {
           setState(() {
             _activeEmergencyAlerts.clear();
             _activeEmergencyAlerts.addAll(liveAlerts);
           });
         }
-      }, onError: (_) {});
+      }, onError: (e) {
+        debugPrint('[SuperAdmin] Emergency alerts stream error: $e');
+      });
     } catch (_) {
       // Offline / unit test safe fallback
     }
@@ -257,9 +276,11 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
   StreamSubscription? _facultySubscription;
 
   void _listenToFaculty() {
+    if (Firebase.apps.isEmpty) return;
     try {
       _facultySubscription = FirebaseFirestore.instance
           .collection(FirestoreCollections.faculty)
+          .limit(100)
           .snapshots()
           .listen((snapshot) {
         if (!mounted) return;
@@ -325,7 +346,7 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
     }
   }
 
-  void _openAddFacultyModal() {
+  Future<void> _openAddFacultyModal() async {
     final formKey = GlobalKey<FormState>();
     final nameController = TextEditingController();
     final emailController = TextEditingController();
@@ -333,15 +354,18 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
     String selectedDept = BaustDepartments.departments.first;
     String selectedDesignation = FacultyDesignations.designations.first;
     String selectedRole = FacultyAccessRoles.roles.first;
+    final messenger = ScaffoldMessenger.of(context);
 
-    showModalBottomSheet(
+    await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => StatefulBuilder(
+      builder: (ctx) => ModalControllerScope(
+        controllers: [nameController, emailController, phoneController],
+        builder: (scopeCtx) => StatefulBuilder(
         builder: (modalCtx, setModalState) => Padding(
           padding: EdgeInsets.only(
             left: 24,
@@ -422,6 +446,13 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                       hintText: '01712345678',
                       prefixIcon: Icon(Icons.phone_outlined, color: BaustColors.primaryNavy),
                     ),
+                    validator: (v) {
+                      if (v == null || v.trim().isEmpty) return null;
+                      if (!AuthConfig.isValidPhone(v.trim())) {
+                        return 'Enter valid BD phone number (e.g. 01712345678)';
+                      }
+                      return null;
+                    },
                   ),
                   const SizedBox(height: 14),
 
@@ -491,10 +522,9 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                     onPressed: _isProvisioningFaculty
                         ? null
                         : () async {
-                            if (formKey.currentState!.validate()) {
+                            if (formKey.currentState?.validate() ?? false) {
                               setModalState(() => _isProvisioningFaculty = true);
 
-                              final messenger = ScaffoldMessenger.of(context);
                               final email = emailController.text.trim().toLowerCase();
                               final name = nameController.text.trim();
                               final phone = phoneController.text.trim().isEmpty ? null : phoneController.text.trim();
@@ -520,52 +550,56 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                               };
 
                               try {
-                                // Save to Firestore faculty collection
-                                await FirebaseFirestore.instance
-                                    .collection(FirestoreCollections.faculty)
-                                    .add({
-                                  ...newFaculty,
-                                  'provisionedAt': FieldValue.serverTimestamp(),
-                                  'provisionedBy': AuthConfig.superAdminEmail,
-                                  'status': 'active',
-                                });
-
-                                // Also ensure any existing user document is upgraded with this role
-                                try {
-                                  final usersByEmail = await FirebaseFirestore.instance
-                                      .collection(FirestoreCollections.users)
-                                      .where('email', isEqualTo: email)
-                                      .limit(1)
-                                      .get();
-                                  if (usersByEmail.docs.isNotEmpty) {
-                                    await usersByEmail.docs.first.reference.update({
-                                      'role': resolvedRole,
-                                      'designation': selectedDesignation,
-                                      'department': selectedDept,
-                                      'accessLevel': selectedRole,
-                                      'approved': true,
-                                      'verificationStatus': 'verified',
-                                    });
-                                  }
-                                } catch (_) {}
-
-                                setState(() {
-                                  _provisionedFaculty.insert(0, newFaculty);
-                                  _systemAccounts.add({
-                                    'name': name,
-                                    'email': email,
-                                    'phone': phone,
-                                    'role': resolvedRole,
-                                    'roleDisplay': selectedDesignation,
-                                    'department': selectedDept,
-                                    'designation': selectedDesignation,
-                                    'status': 'Verified & Active Personnel',
-                                    'isSuperAdmin': false,
-                                    'badgeColor': (resolvedRole == 'doctor' || resolvedRole == 'pharmacist')
-                                        ? BaustColors.emergencyRed
-                                        : BaustColors.primaryNavy,
+                                if (Firebase.apps.isNotEmpty) {
+                                  // Save to Firestore faculty collection
+                                  await FirebaseFirestore.instance
+                                      .collection(FirestoreCollections.faculty)
+                                      .add({
+                                    ...newFaculty,
+                                    'provisionedAt': FieldValue.serverTimestamp(),
+                                    'provisionedBy': AuthConfig.superAdminEmail,
+                                    'status': 'active',
                                   });
-                                });
+
+                                  // Also ensure any existing user document is upgraded with this role
+                                  try {
+                                    final usersByEmail = await FirebaseFirestore.instance
+                                        .collection(FirestoreCollections.users)
+                                        .where('email', isEqualTo: email)
+                                        .limit(1)
+                                        .get();
+                                    if (usersByEmail.docs.isNotEmpty) {
+                                      await usersByEmail.docs.first.reference.update({
+                                        'role': resolvedRole,
+                                        'designation': selectedDesignation,
+                                        'department': selectedDept,
+                                        'accessLevel': selectedRole,
+                                        'approved': true,
+                                        'verificationStatus': 'verified',
+                                      });
+                                    }
+                                  } catch (_) {}
+                                }
+
+                                if (mounted) {
+                                  setState(() {
+                                    _provisionedFaculty.insert(0, newFaculty);
+                                    _systemAccounts.add({
+                                      'name': name,
+                                      'email': email,
+                                      'phone': phone,
+                                      'role': resolvedRole,
+                                      'roleDisplay': selectedDesignation,
+                                      'department': selectedDept,
+                                      'designation': selectedDesignation,
+                                      'status': 'Verified & Active Personnel',
+                                      'isSuperAdmin': false,
+                                      'badgeColor': (resolvedRole == 'doctor' || resolvedRole == 'pharmacist')
+                                          ? BaustColors.emergencyRed
+                                          : BaustColors.primaryNavy,
+                                    });
+                                  });
+                                }
 
                                 if (ctx.mounted) Navigator.pop(ctx);
 
@@ -585,42 +619,27 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                                   ),
                                 );
                               } catch (e) {
-                                // Fallback: still add locally
-                                setState(() {
-                                  _provisionedFaculty.insert(0, newFaculty);
-                                  _systemAccounts.add({
-                                    'name': name,
-                                    'email': email,
-                                    'phone': phone,
-                                    'role': resolvedRole,
-                                    'roleDisplay': selectedDesignation,
-                                    'department': selectedDept,
-                                    'designation': selectedDesignation,
-                                    'status': 'Locally Provisioned',
-                                    'isSuperAdmin': false,
-                                    'badgeColor': BaustColors.primaryNavy,
-                                  });
-                                });
-
-                                if (ctx.mounted) Navigator.pop(ctx);
-
                                 messenger.clearSnackBars();
                                 messenger.showSnackBar(
                                   SnackBar(
-                                    backgroundColor: Colors.orange.shade800,
+                                    backgroundColor: BaustColors.emergencyRed,
                                     content: Row(
                                       children: [
-                                        const Icon(Icons.cloud_off, color: Colors.white),
+                                        const Icon(Icons.error_outline, color: Colors.white),
                                         const SizedBox(width: 8),
                                         Expanded(
-                                          child: Text('⚠️ Provisioned locally ($name). Cloud notice: $e'),
+                                          child: Text('Failed to provision $name in Firestore: $e'),
                                         ),
                                       ],
                                     ),
                                   ),
                                 );
                               } finally {
-                                _isProvisioningFaculty = false;
+                                if (modalCtx.mounted) {
+                                  setModalState(() => _isProvisioningFaculty = false);
+                                } else {
+                                  _isProvisioningFaculty = false;
+                                }
                               }
                             }
                           },
@@ -630,6 +649,7 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -729,11 +749,12 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: 'Simulate Student SOS (Test Tool)',
-            icon: const Icon(Icons.notification_add_outlined, color: BaustColors.emergencyRed),
-            onPressed: _simulateStudentSos,
-          ),
+          if (_showDevTools)
+            IconButton(
+              tooltip: 'Simulate Student SOS (Test Tool)',
+              icon: const Icon(Icons.notification_add_outlined, color: BaustColors.emergencyRed),
+              onPressed: _simulateStudentSos,
+            ),
           IconButton(
             tooltip: 'Sign Out',
             icon: const Icon(Icons.logout_rounded),
@@ -980,33 +1001,41 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: const [
-                  Icon(Icons.emergency, color: BaustColors.emergencyRed, size: 20),
-                  SizedBox(width: 8),
-                  Text(
-                    'LIVE EMERGENCY SOS TESTING MONITOR',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 0.8,
-                      color: BaustColors.emergencyRed,
+              Expanded(
+                child: Row(
+                  children: [
+                    const Icon(Icons.emergency, color: BaustColors.emergencyRed, size: 20),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        _showDevTools
+                            ? 'LIVE EMERGENCY SOS TESTING MONITOR'
+                            : 'LIVE EMERGENCY SOS MONITOR',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.8,
+                          color: BaustColors.emergencyRed,
+                        ),
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: BaustColors.emergencyRed,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                  elevation: 0,
+                  ],
                 ),
-                icon: const Icon(Icons.add_alert, size: 14),
-                label: const Text('Simulate SOS (Test Tool)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
-                onPressed: _simulateStudentSos,
               ),
+              if (_showDevTools)
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: BaustColors.emergencyRed,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    elevation: 0,
+                  ),
+                  icon: const Icon(Icons.add_alert, size: 14),
+                  label: const Text('Simulate SOS (Test Tool)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                  onPressed: _simulateStudentSos,
+                ),
             ],
           ),
           const SizedBox(height: 6),
@@ -1136,31 +1165,42 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Row(
-              children: [
-                Icon(Icons.manage_accounts, color: BaustColors.primaryNavy, size: 20),
-                SizedBox(width: 8),
-                Text(
-                  'DEMO SYSTEM ACCOUNTS [TEST TOOLS]',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 1,
-                    color: BaustColors.primaryNavy,
+            Expanded(
+              child: Row(
+                children: [
+                  const Icon(Icons.manage_accounts, color: BaustColors.primaryNavy, size: 20),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      _showDevTools
+                          ? 'DEMO SYSTEM ACCOUNTS [TEST TOOLS]'
+                          : 'SYSTEM ACCOUNTS DIRECTORY',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1,
+                        color: BaustColors.primaryNavy,
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
             Text(
-              '${filteredAccounts.length} Demo Accounts',
+              _showDevTools
+                  ? '${filteredAccounts.length} Demo Accounts'
+                  : '${filteredAccounts.length} Accounts',
               style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: BaustColors.textMuted),
             ),
           ],
         ),
         const SizedBox(height: 4),
-        const Text(
-          '[Test Tools] Review baseline demo/test accounts (Students, Doctors, Pharmacists, Nurses, and SuperAdmin). These accounts are provided as test tools for system evaluation, not real records.',
-          style: TextStyle(fontSize: 11, color: BaustColors.textMuted),
+        Text(
+          _showDevTools
+              ? '[Test Tools] Review baseline demo/test accounts (Students, Doctors, Pharmacists, Nurses, and SuperAdmin). These accounts are provided as test tools for system evaluation, not real records.'
+              : 'Review institutional accounts (Students, Doctors, Pharmacists, Nurses, and SuperAdmin).',
+          style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
         ),
         const SizedBox(height: 12),
 
@@ -1654,11 +1694,14 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                           color: isMedical ? BaustColors.emergencyRed : BaustColors.textMuted,
                         ),
                         const SizedBox(width: 6),
-                        Text(
-                          faculty['designation']!,
-                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                        Expanded(
+                          child: Text(
+                            faculty['designation'] ?? 'Faculty Member',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                          ),
                         ),
-                        const Spacer(),
+                        const SizedBox(width: 8),
                         Icon(
                           isMedical ? Icons.local_hospital_outlined : Icons.school,
                           size: 15,
@@ -1667,7 +1710,7 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                         const SizedBox(width: 6),
                         Flexible(
                           child: Text(
-                            faculty['department']!.split('(').first.trim(),
+                            (faculty['department'] ?? 'General').split('(').first.trim(),
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 11,
@@ -1764,13 +1807,16 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
           Builder(
             builder: (context) {
               Stream<QuerySnapshot<Map<String, dynamic>>>? stream;
-              try {
-                stream = FirebaseFirestore.instance
-                    .collection('users')
-                    .where('verificationStatus', isEqualTo: 'pending')
-                    .snapshots();
-              } catch (_) {
-                stream = null;
+              if (Firebase.apps.isNotEmpty) {
+                try {
+                  stream = FirebaseFirestore.instance
+                      .collection('users')
+                      .where('verificationStatus', isEqualTo: 'pending')
+                      .limit(50)
+                      .snapshots();
+                } catch (_) {
+                  stream = null;
+                }
               }
 
               if (stream == null) {
@@ -1793,6 +1839,15 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
               return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                 stream: stream,
                 builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    'Unable to load pending accounts: ${snapshot.error}',
+                    style: const TextStyle(fontSize: 12, color: BaustColors.emergencyRed),
+                  ),
+                );
+              }
               if (snapshot.connectionState == ConnectionState.waiting) {
                 return const Center(
                   child: Padding(
@@ -1952,6 +2007,20 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
   }
 
   Future<void> _updateAccountRole(String uid, String role, bool approved) async {
+    // [DEMO_MODE_START]
+    final currentEmail = ref.read(authControllerProvider).userProfile?.email;
+    if (DemoConfig.kEnableDemoLogin && DemoConfig.isDemoEmail(currentEmail)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: BaustColors.primaryArmyGreen,
+            content: Text('Demo Mode: Approval as ${role.toUpperCase()} simulated. Real accounts protected.'),
+          ),
+        );
+      }
+      return;
+    }
+    // [DEMO_MODE_END]
     try {
       await FirebaseFirestore.instance.collection('users').doc(uid).set({
         'role': role,
@@ -1981,6 +2050,20 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
   }
 
   Future<void> _rejectAccount(String uid) async {
+    // [DEMO_MODE_START]
+    final currentEmail = ref.read(authControllerProvider).userProfile?.email;
+    if (DemoConfig.kEnableDemoLogin && DemoConfig.isDemoEmail(currentEmail)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: Colors.orange,
+            content: Text('Demo Mode: Rejection simulated. Real accounts protected.'),
+          ),
+        );
+      }
+      return;
+    }
+    // [DEMO_MODE_END]
     try {
       await FirebaseFirestore.instance.collection('users').doc(uid).set({
         'verificationStatus': 'rejected',
@@ -2050,13 +2133,16 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
           Builder(
             builder: (context) {
               Stream<QuerySnapshot<Map<String, dynamic>>>? stream;
-              try {
-                stream = FirebaseFirestore.instance
-                    .collection('access_logs')
-                    .orderBy('createdAt', descending: true)
-                    .snapshots();
-              } catch (_) {
-                stream = null;
+              if (Firebase.apps.isNotEmpty) {
+                try {
+                  stream = FirebaseFirestore.instance
+                      .collection('access_logs')
+                      .orderBy('createdAt', descending: true)
+                      .limit(50)
+                      .snapshots();
+                } catch (_) {
+                  stream = null;
+                }
               }
 
               if (stream == null) {
@@ -2079,6 +2165,15 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
               return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                 stream: stream,
                 builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    return Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(
+                        'Unable to load access logs: ${snapshot.error}',
+                        style: const TextStyle(fontSize: 12, color: BaustColors.emergencyRed),
+                      ),
+                    );
+                  }
                   if (snapshot.connectionState == ConnectionState.waiting) {
                     return const Center(
                       child: Padding(
