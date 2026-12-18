@@ -845,7 +845,7 @@ void main() {
             isA<GeminiApiException>().having(
               (e) => e.userMessage,
               'userMessage',
-              equals('AI service is temporarily unavailable. You can continue by filling the form manually.'),
+              equals('AI service is temporarily unavailable. You can skip this step and enter your medical history manually.'),
             ),
           ),
         );

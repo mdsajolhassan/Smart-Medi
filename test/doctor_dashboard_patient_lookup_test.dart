@@ -200,7 +200,7 @@ void main() {
 
       // 1. Verify Top Red Known Allergies Banner
       expect(find.text('CRITICAL MEDICAL ALERT — KNOWN ALLERGIES'), findsOneWidget);
-      expect(find.text('Known Allergies: Penicillin Allergy, Dust Allergy'), findsOneWidget);
+      expect(find.text('Known Allergies: Penicillin Allergy, Dust Allergy (AI-extracted, unverified)'), findsOneWidget);
 
       // 2. Verify Patient Dossier Header with unverified blood group chip
       expect(find.text('MD. Sajol Hassan'), findsOneWidget);
@@ -243,7 +243,7 @@ void main() {
 
       // Verify fallback allergy banner
       expect(find.text('CRITICAL MEDICAL ALERT — KNOWN ALLERGIES'), findsOneWidget);
-      expect(find.text('Known allergies: Not found - confirm with patient'), findsOneWidget);
+      expect(find.text('No allergy information on file – confirm with patient'), findsOneWidget);
 
       // Verify exact empty history state text
       expect(find.text('This student has not uploaded a medical history yet.'), findsOneWidget);
