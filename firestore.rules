@@ -72,6 +72,13 @@ service cloud.firestore {
         && userDoc(request.auth.uid).get('approved', false) == true;
     }
 
+    function isStaff() {
+      return emailVerified()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && userDoc(request.auth.uid).role == 'staff'
+        && userDoc(request.auth.uid).get('approved', false) == true;
+    }
+
     function isMedicalStaff() {
       return isSuperAdmin() || (emailVerified()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
@@ -131,7 +138,7 @@ service cloud.firestore {
     // =========================================================================
     match /students/{uid} {
       allow read, write: if isSuperAdmin();
-      allow read: if (isOwner(uid) && isMember()) || isDoctor();
+      allow read: if (isOwner(uid) && isMember()) || isDoctor() || isStaff();
 
       allow create: if isOwner(uid) && isMember() && bgNotVerified();
       allow update: if isOwner(uid) && isMember()
@@ -232,7 +239,7 @@ service cloud.firestore {
     // 9. sick_leaves/{leaveId}
     // =========================================================================
     match /sick_leaves/{leaveId} {
-      allow read: if (isMember() && resource.data.studentId == request.auth.uid) || isDoctor() || isAdmin();
+      allow read: if (isMember() && resource.data.studentId == request.auth.uid) || isDoctor() || isAdmin() || isStaff();
       allow write: if isDoctor();
     }
 

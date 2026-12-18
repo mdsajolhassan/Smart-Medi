@@ -1095,4 +1095,207 @@ describe('Smart Medi Firestore Security Rules Unit Tests (Phase 1 Second Hardeni
       createdAt: new Date(),
     }));
   });
+
+  // 26. Approved verified staff CAN read /students/{uid} and /sick_leaves/{leaveId}
+  it('26. Approved verified staff CAN read /students/{uid} and /sick_leaves/{leaveId}', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await db.collection('users').doc('staff_approved').set({
+        uid: 'staff_approved',
+        role: 'staff',
+        email: 'faculty@baust.edu.bd',
+        approved: true,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('students').doc('student_sajol').set({
+        studentId: '0802420205101137',
+        studentRoll: '0802420205101137',
+        displayName: 'MD. Sajol Hassan',
+        department: 'Dept of CSE',
+        bloodGroup: 'B+',
+        bloodGroupVerified: false,
+      });
+      await db.collection('sick_leaves').doc('leave_1').set({
+        leaveId: 'leave_1',
+        studentId: 'student_sajol',
+        studentRoll: '0802420205101137',
+        studentName: 'MD. Sajol Hassan',
+        department: 'Dept of CSE',
+        doctorId: 'doctor_active',
+        reason: 'Viral Fever',
+        daysRecommended: 3,
+        status: 'ACTIVE',
+        issuedAt: new Date(),
+      });
+    });
+
+    const staffDb = testEnv.authenticatedContext('staff_approved', {
+      email: 'faculty@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    // Read single student doc and query students -> SUCCEEDS
+    await assertSucceeds(staffDb.collection('students').doc('student_sajol').get());
+    const studentSnap = await assertSucceeds(
+      staffDb.collection('students').where('studentId', '==', '0802420205101137').get()
+    );
+    assert.strictEqual(studentSnap.docs.length, 1);
+
+    // Read single sick_leave doc and query sick_leaves -> SUCCEEDS
+    await assertSucceeds(staffDb.collection('sick_leaves').doc('leave_1').get());
+    const leaveSnap = await assertSucceeds(
+      staffDb.collection('sick_leaves').where('studentId', '==', 'student_sajol').get()
+    );
+    assert.strictEqual(leaveSnap.docs.length, 1);
+  });
+
+  // 27. Unapproved staff (approved: false) and unverified-email staff CANNOT read /students/{uid} or /sick_leaves/{leaveId}
+  it('27. Unapproved staff (approved: false) CANNOT read /students/{uid} or /sick_leaves/{leaveId}', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await db.collection('users').doc('staff_unapproved').set({
+        uid: 'staff_unapproved',
+        role: 'staff',
+        email: 'unapp.faculty@baust.edu.bd',
+        approved: false,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('users').doc('staff_email_unverified').set({
+        uid: 'staff_email_unverified',
+        role: 'staff',
+        email: 'unver.faculty@baust.edu.bd',
+        approved: true,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('students').doc('student_sajol').set({
+        studentId: '0802420205101137',
+        displayName: 'MD. Sajol Hassan',
+        department: 'Dept of CSE',
+      });
+      await db.collection('sick_leaves').doc('leave_1').set({
+        leaveId: 'leave_1',
+        studentId: 'student_sajol',
+        reason: 'Viral Fever',
+        status: 'ACTIVE',
+      });
+    });
+
+    const unapprovedStaffDb = testEnv.authenticatedContext('staff_unapproved', {
+      email: 'unapp.faculty@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    await assertFails(unapprovedStaffDb.collection('students').doc('student_sajol').get());
+    await assertFails(unapprovedStaffDb.collection('students').where('studentId', '==', '0802420205101137').get());
+    await assertFails(unapprovedStaffDb.collection('sick_leaves').doc('leave_1').get());
+    await assertFails(unapprovedStaffDb.collection('sick_leaves').where('studentId', '==', 'student_sajol').get());
+
+    const unverifiedEmailStaffDb = testEnv.authenticatedContext('staff_email_unverified', {
+      email: 'unver.faculty@baust.edu.bd',
+      email_verified: false,
+    }).firestore();
+
+    await assertFails(unverifiedEmailStaffDb.collection('students').doc('student_sajol').get());
+    await assertFails(unverifiedEmailStaffDb.collection('sick_leaves').doc('leave_1').get());
+  });
+
+  // 28. Approved staff CANNOT read medical_histories, prescriptions, or other private collections, and CANNOT write students or sick_leaves
+  it('28. Approved staff CANNOT read medical_histories or prescriptions, and CANNOT write students or sick_leaves', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await db.collection('users').doc('staff_approved').set({
+        uid: 'staff_approved',
+        role: 'staff',
+        email: 'faculty@baust.edu.bd',
+        approved: true,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('students').doc('student_sajol').set({
+        studentId: '0802420205101137',
+        displayName: 'MD. Sajol Hassan',
+        department: 'Dept of CSE',
+      });
+      await db.collection('medical_histories').doc('student_sajol').set({
+        studentId: 'student_sajol',
+        bloodGroup: 'B+',
+        knownAllergies: ['Dust Allergy'],
+      });
+      await db.collection('prescriptions').doc('rx_1').set({
+        studentUid: 'student_sajol',
+        studentId: '0802420205101137',
+        studentName: 'MD. Sajol Hassan',
+        doctorUid: 'doc_1',
+        doctorName: 'Dr. Nakib',
+        doctorDesignation: 'Medical Officer',
+        diagnosis: 'Fever',
+        items: [{ name: 'Napa' }],
+        source: 'digital',
+        createdAt: new Date(),
+      });
+      await db.collection('sick_leaves').doc('leave_1').set({
+        leaveId: 'leave_1',
+        studentId: 'student_sajol',
+        reason: 'Viral Fever',
+        status: 'ACTIVE',
+      });
+      await db.collection('emergency_contacts').doc('student_sajol').set({
+        name: 'Parent',
+        phone: '01711000000',
+        relationship: 'Father',
+      });
+      await db.collection('access_logs').doc('log_1').set({
+        doctorUid: 'doc_1',
+        doctorName: 'Dr. Nakib',
+        studentUid: 'student_sajol',
+        studentId: '0802420205101137',
+        action: 'view_history',
+        createdAt: new Date(),
+      });
+      await db.collection('emergency_alerts').doc('alert_1').set({
+        alertId: 'alert_1',
+        studentId: 'student_sajol',
+        status: 'TRIGGERED',
+        triggeredAt: new Date(),
+      });
+      await db.collection('faculty').doc('fac_1').set({
+        name: 'Prof. X',
+        department: 'CSE',
+      });
+    });
+
+    const staffDb = testEnv.authenticatedContext('staff_approved', {
+      email: 'faculty@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    // Denied reads on restricted clinical/private collections
+    await assertFails(staffDb.collection('medical_histories').doc('student_sajol').get());
+    await assertFails(staffDb.collection('prescriptions').doc('rx_1').get());
+    await assertFails(staffDb.collection('emergency_contacts').doc('student_sajol').get());
+    await assertFails(staffDb.collection('access_logs').doc('log_1').get());
+    await assertFails(staffDb.collection('emergency_alerts').doc('alert_1').get());
+    await assertFails(staffDb.collection('faculty').doc('fac_1').get());
+
+    // Denied writes on sick_leaves (create, update, delete)
+    await assertFails(staffDb.collection('sick_leaves').doc('leave_new').set({
+      leaveId: 'leave_new',
+      studentId: 'student_sajol',
+      reason: 'Unauthorized leave',
+      status: 'ACTIVE',
+    }));
+    await assertFails(staffDb.collection('sick_leaves').doc('leave_1').update({
+      status: 'REVOKED',
+    }));
+    await assertFails(staffDb.collection('sick_leaves').doc('leave_1').delete());
+
+    // Denied writes on another student's students/{uid} document
+    await assertFails(staffDb.collection('students').doc('student_sajol').update({
+      department: 'Tampered',
+    }));
+    await assertFails(staffDb.collection('students').doc('student_sajol').delete());
+  });
 });

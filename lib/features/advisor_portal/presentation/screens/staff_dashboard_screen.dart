@@ -1,9 +1,13 @@
+import 'dart:async';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
 import '../../../../core/widgets/smart_medi_drawer.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
+import '../../../medical_operations/presentation/screens/doctor_dashboard_screen.dart';
 
 class StaffDashboardScreen extends ConsumerStatefulWidget {
   const StaffDashboardScreen({super.key});
@@ -13,8 +17,13 @@ class StaffDashboardScreen extends ConsumerStatefulWidget {
 }
 
 class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
-  // Comprehensive student dataset across BAUST departments and cohorts
+  // Live university student roster & department sick-leave feed from Firestore
   final List<Map<String, dynamic>> _allUniversityStudents = [];
+  final List<Map<String, dynamic>> _departmentSickLeaves = [];
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _studentsSub;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _sickLeavesSub;
+  bool _isLoadingData = false;
+  String? _streamError;
 
   late String _activeHierarchyTier;
   String _departmentFilter = 'All Departments';
@@ -25,6 +34,118 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
   void initState() {
     super.initState();
     _activeHierarchyTier = 'Head of Department';
+    _listenToLivePortalData();
+  }
+
+  @override
+  void dispose() {
+    _studentsSub?.cancel();
+    _sickLeavesSub?.cancel();
+    super.dispose();
+  }
+
+  void _listenToLivePortalData() {
+    if (Firebase.apps.isEmpty) return;
+    _isLoadingData = true;
+    try {
+      _studentsSub = FirebaseFirestore.instance
+          .collection(FirestoreCollections.students)
+          .limit(150)
+          .snapshots()
+          .listen(
+        (snap) {
+          if (!mounted) return;
+          final loaded = snap.docs.map((doc) {
+            final data = doc.data();
+            final rawDept = data['department']?.toString();
+            final dept = rawDept != null && rawDept.trim().isNotEmpty
+                ? normalizeSickLeaveDepartment(rawDept)
+                : BaustDepartments.departments.first;
+            return <String, dynamic>{
+              'uid': doc.id,
+              'name': (data['displayName'] ?? data['name'] ?? 'BAUST Student').toString(),
+              'roll': (data['studentRoll'] ?? data['studentId'] ?? 'N/A').toString(),
+              'department': dept,
+              'batch': (data['batch'] ?? data['level'] ?? 'Undergraduate').toString(),
+              'hall': (data['residentialHall'] ?? 'Campus Resident').toString(),
+              'room': (data['roomNumber'] ?? 'N/A').toString(),
+              'blood': (data['bloodGroup'] ?? 'Unverified').toString(),
+              'advisor': (data['advisorName'] ?? data['advisorId'] ?? 'Department Advisor').toString(),
+              'flags': List<String>.from(data['criticalFlags'] ?? const []),
+              'hasEmergency': data['hasActiveEmergency'] == true,
+            };
+          }).toList();
+          setState(() {
+            _isLoadingData = false;
+            _streamError = null;
+            _allUniversityStudents
+              ..clear()
+              ..addAll(loaded);
+          });
+        },
+        onError: (e) {
+          if (!mounted) return;
+          setState(() {
+            _isLoadingData = false;
+            _streamError = 'Notice loading student roster: $e';
+          });
+        },
+      );
+
+      _sickLeavesSub = FirebaseFirestore.instance
+          .collection('sick_leaves')
+          .orderBy('createdAt', descending: true)
+          .limit(100)
+          .snapshots()
+          .listen(
+        (snap) {
+          if (!mounted) return;
+          final leaves = snap.docs.map((doc) {
+            final data = doc.data();
+            final rawDept = data['department']?.toString();
+            return <String, dynamic>{
+              'leaveId': data['leaveId'] ?? doc.id,
+              'studentName': (data['studentName'] ?? 'Unknown Student').toString(),
+              'studentRoll': (data['studentRoll'] ?? 'N/A').toString(),
+              'department': normalizeSickLeaveDepartment(rawDept),
+              'days': data['days'] ?? 1,
+              'startDate': (data['startDate'] ?? '').toString(),
+              'endDate': (data['endDate'] ?? '').toString(),
+              'diagnosis': (data['diagnosis'] ?? '').toString(),
+              'doctorNote': (data['doctorNote'] ?? '').toString(),
+              'status': (data['status'] ?? 'APPROVED & DISPATCHED').toString(),
+            };
+          }).toList();
+          setState(() {
+            _departmentSickLeaves
+              ..clear()
+              ..addAll(leaves);
+          });
+        },
+        onError: (e) {
+          if (!mounted) return;
+          setState(() {
+            _streamError ??= 'Notice loading sick leaves: $e';
+          });
+        },
+      );
+    } catch (e) {
+      _isLoadingData = false;
+      _streamError = 'Unable to attach live faculty streams: $e';
+    }
+  }
+
+  List<Map<String, dynamic>> _getFilteredSickLeaves(UserProfile? user) {
+    final staffDept = normalizeSickLeaveDepartment(user?.department);
+    return _departmentSickLeaves.where((leave) {
+      if (_activeHierarchyTier == 'VC / Proctor') {
+        if (_departmentFilter != 'All Departments') {
+          return leave['department'] == _departmentFilter;
+        }
+        return true;
+      }
+      return leave['department'] == staffDept;
+    }).toList();
   }
 
   @override
@@ -105,8 +226,8 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
     final authState = ref.watch(authControllerProvider);
     final user = authState.userProfile;
     final filteredList = _getFilteredStudents(user);
+    final filteredLeaves = _getFilteredSickLeaves(user);
 
-    final emergencyCount = filteredList.where((s) => s['hasEmergency'] == true).length;
     final criticalFlagCount =
         filteredList.where((s) => (s['flags'] as List).isNotEmpty).length;
 
@@ -177,9 +298,31 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
             // Metrics Summary Row
             _buildMetricsRow(
               totalCount: filteredList.length,
-              emergencyCount: emergencyCount,
+              sickLeaveCount: filteredLeaves.length,
               criticalCount: criticalFlagCount,
             ),
+
+            if (_streamError != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade50,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.red.shade200),
+                ),
+                child: Text(
+                  _streamError!,
+                  style: const TextStyle(fontSize: 12, color: BaustColors.emergencyRed),
+                ),
+              ),
+            ],
+
+            const SizedBox(height: 16),
+
+            // Live Dispatched Digital Sick Leave Notices
+            _buildDepartmentSickLeavesSection(filteredLeaves),
 
             const SizedBox(height: 16),
 
@@ -192,15 +335,19 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'ACTIVE COHORT STUDENTS (${filteredList.length})',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 1,
-                    color: BaustColors.textMuted,
+                Expanded(
+                  child: Text(
+                    'ACTIVE COHORT STUDENTS (${filteredList.length})',
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 1,
+                      color: BaustColors.textMuted,
+                    ),
                   ),
                 ),
+                const SizedBox(width: 8),
                 Text(
                   _activeHierarchyTier,
                   style: const TextStyle(
@@ -215,7 +362,12 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
             const SizedBox(height: 10),
 
             // Student Cards List
-            if (filteredList.isEmpty)
+            if (_isLoadingData && filteredList.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 28),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (filteredList.isEmpty)
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(32),
@@ -316,52 +468,58 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Row(
-                  children: [
-                    Icon(
-                      isExecutive ? Icons.military_tech : Icons.security,
-                      color: Colors.amberAccent,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 8),
-                    const Flexible(
-                      child: Text(
-                        'Active RBAC Governance Tier:',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    isExecutive ? Icons.military_tech : Icons.security,
+                    color: Colors.amberAccent,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 8),
+                  const Flexible(
+                    child: Text(
+                      'Active RBAC Governance Tier:',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
               if (kDebugMode || const bool.fromEnvironment('SHOW_DEV_SANDBOX', defaultValue: false))
-                DropdownButton<String>(
-                  value: _activeHierarchyTier,
-                  dropdownColor: const Color(0xFF1E293B),
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 12,
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 220),
+                  child: DropdownButton<String>(
+                    value: _activeHierarchyTier,
+                    isExpanded: true,
+                    dropdownColor: const Color(0xFF1E293B),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12,
+                    ),
+                    underline: const SizedBox.shrink(),
+                    icon: const Icon(Icons.arrow_drop_down, color: Colors.amberAccent),
+                    items: const [
+                      DropdownMenuItem(value: 'VC / Proctor', child: Text('VC / Proctor (University)', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 'Head of Department', child: Text('Head of Department', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 'Batch Coordinator', child: Text('Batch Coordinator', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 'Advisor', child: Text('Advisor (Guide Teacher)', overflow: TextOverflow.ellipsis)),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) setState(() => _activeHierarchyTier = val);
+                    },
                   ),
-                  underline: const SizedBox.shrink(),
-                  icon: const Icon(Icons.arrow_drop_down, color: Colors.amberAccent),
-                  items: const [
-                    DropdownMenuItem(value: 'VC / Proctor', child: Text('VC / Proctor (University)')),
-                    DropdownMenuItem(value: 'Head of Department', child: Text('Head of Department')),
-                    DropdownMenuItem(value: 'Batch Coordinator', child: Text('Batch Coordinator')),
-                    DropdownMenuItem(value: 'Advisor', child: Text('Advisor (Guide Teacher)')),
-                  ],
-                  onChanged: (val) {
-                    if (val != null) setState(() => _activeHierarchyTier = val);
-                  },
                 )
               else
                 Container(
@@ -407,7 +565,7 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
 
   Widget _buildMetricsRow({
     required int totalCount,
-    required int emergencyCount,
+    required int sickLeaveCount,
     required int criticalCount,
   }) {
     return Row(
@@ -415,14 +573,112 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
         _buildMetricTile('Cohort Total', '$totalCount', BaustColors.primaryNavy, Icons.school),
         const SizedBox(width: 10),
         _buildMetricTile(
-          'Active SOS',
-          '$emergencyCount',
-          emergencyCount > 0 ? BaustColors.emergencyRed : Colors.grey,
-          Icons.emergency_share,
+          'Sick Leaves',
+          '$sickLeaveCount',
+          sickLeaveCount > 0 ? BaustColors.primaryArmyGreen : Colors.grey,
+          Icons.assignment_turned_in_outlined,
         ),
         const SizedBox(width: 10),
         _buildMetricTile('Critical Flags', '$criticalCount', Colors.amber.shade800, Icons.flag),
       ],
+    );
+  }
+
+  Widget _buildDepartmentSickLeavesSection(List<Map<String, dynamic>> leaves) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.grey.shade200),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.assignment_turned_in, color: BaustColors.primaryArmyGreen, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'DISPATCHED SICK LEAVE NOTICES (${leaves.length})',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.8,
+                    color: BaustColors.primaryArmyGreen,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (leaves.isEmpty)
+            const Text(
+              'No medical sick leave certificates dispatched for this scope yet.',
+              style: TextStyle(fontSize: 12, color: BaustColors.textMuted),
+            )
+          else
+            ...leaves.take(10).map((leave) {
+              final days = leave['days'] ?? 1;
+              return Container(
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.grey.shade200),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${leave['studentName']} (${leave['studentRoll']})',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: BaustColors.primaryArmyGreen.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            '$days ${days == 1 ? "Day" : "Days"}',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                              color: BaustColors.primaryArmyGreen,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${leave['department']} • ${leave['startDate']} to ${leave['endDate']}',
+                      style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+                    ),
+                    if ((leave['diagnosis'] ?? '').toString().isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        'Clinical Basis: ${leave['diagnosis']}',
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            }),
+        ],
+      ),
     );
   }
 
@@ -483,6 +739,7 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
             const SizedBox(height: 10),
             DropdownButtonFormField<String>(
               initialValue: _departmentFilter,
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: 'Filter by Department',
                 prefixIcon: Icon(Icons.filter_alt_outlined, color: BaustColors.primaryNavy),
@@ -491,7 +748,16 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
               items: [
                 'All Departments',
                 ...BaustDepartments.departments,
-              ].map((d) => DropdownMenuItem(value: d, child: Text(d, style: const TextStyle(fontSize: 12)))).toList(),
+              ]
+                  .map((d) => DropdownMenuItem(
+                        value: d,
+                        child: Text(
+                          d,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ))
+                  .toList(),
               onChanged: (val) {
                 if (val != null) setState(() => _departmentFilter = val);
               },
@@ -503,16 +769,17 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
             const SizedBox(height: 10),
             DropdownButtonFormField<String>(
               initialValue: _batchFilter,
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: 'Filter by Academic Batch',
                 prefixIcon: Icon(Icons.calendar_today_outlined, color: BaustColors.primaryNavy),
                 contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 12),
               ),
               items: const [
-                DropdownMenuItem(value: 'All Batches', child: Text('All Department Batches')),
-                DropdownMenuItem(value: '10th Batch', child: Text('10th Batch (Senior)')),
-                DropdownMenuItem(value: '11th Batch', child: Text('11th Batch (Junior)')),
-                DropdownMenuItem(value: '12th Batch', child: Text('12th Batch (Freshmen)')),
+                DropdownMenuItem(value: 'All Batches', child: Text('All Department Batches', overflow: TextOverflow.ellipsis)),
+                DropdownMenuItem(value: '10th Batch', child: Text('10th Batch (Senior)', overflow: TextOverflow.ellipsis)),
+                DropdownMenuItem(value: '11th Batch', child: Text('11th Batch (Junior)', overflow: TextOverflow.ellipsis)),
+                DropdownMenuItem(value: '12th Batch', child: Text('12th Batch (Freshmen)', overflow: TextOverflow.ellipsis)),
               ],
               onChanged: (val) {
                 if (val != null) setState(() => _batchFilter = val);
@@ -560,9 +827,12 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
                     children: [
                       Row(
                         children: [
-                          Text(
-                            student['name'],
-                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                          Expanded(
+                            child: Text(
+                              student['name'],
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                            ),
                           ),
                           if (hasEmergency) ...[
                             const SizedBox(width: 6),

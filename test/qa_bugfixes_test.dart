@@ -1,11 +1,17 @@
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:smart_medi/features/auth_rbac/presentation/controllers/auth_controller.dart';
 import 'package:smart_medi/features/dashboard/presentation/screens/medical_history_tab_screen.dart';
 import 'package:smart_medi/features/dashboard/presentation/widgets/doctor_allergies_banner.dart';
 import 'package:smart_medi/features/dashboard/presentation/widgets/manual_medical_history_modal.dart';
+import 'package:smart_medi/features/medical_onboarding_ai/data/services/gemini_ai_service.dart';
 import 'package:smart_medi/features/medical_onboarding_ai/presentation/screens/medical_onboarding_screen.dart';
+import 'package:smart_medi/features/advisor_portal/presentation/screens/staff_dashboard_screen.dart';
 import 'package:smart_medi/features/emergency_sos/presentation/screens/sos_screen.dart';
 import 'package:smart_medi/features/emergency_sos/presentation/controllers/sos_controller.dart';
 import 'package:smart_medi/features/medical_operations/presentation/screens/pharmacist_inventory_screen.dart';
@@ -504,6 +510,7 @@ void main() {
         const PharmacistInventoryScreen(),
         const PatientCheckInLogScreen(),
         const BloodDonorDirectoryScreen(),
+        const StaffDashboardScreen(),
         const LoginScreen(),
       ]) {
         await tester.pumpWidget(
@@ -522,6 +529,92 @@ void main() {
           reason: 'Unexpected layout/runtime exception on ${screen.runtimeType} at 360px',
         );
       }
+    });
+
+    test('PROD-01: GeminiAiService routes via server proxy when no client keys are loaded', () async {
+      GeminiAiService.resetSessionState();
+      GeminiAiService.geminiApiKeys = [];
+
+      String? capturedAuthHeader;
+      Uri? capturedUri;
+      final mockClient = MockClient((request) async {
+        capturedUri = request.url;
+        capturedAuthHeader = request.headers['authorization'] ?? request.headers['Authorization'];
+        return http.Response(
+          jsonEncode({
+            'candidates': [
+              {
+                'content': {
+                  'parts': [
+                    {
+                      'text': jsonEncode({
+                        'document_type': 'clinical_record',
+                        'classification_reason': 'Clinical prescription',
+                        'blood_group': 'B+',
+                        'known_allergies': ['Penicillin'],
+                        'chronic_conditions': ['Asthma'],
+                        'medications': [],
+                        'procedures': [],
+                        'diagnoses': [],
+                        'follow_ups': [],
+                        'clinical_summary': 'Test extraction',
+                      }),
+                    }
+                  ]
+                }
+              }
+            ]
+          }),
+          200,
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        proxyUriOverride: Uri.parse('https://smart-medi-xi.vercel.app/api/gemini'),
+        idTokenProvider: () async => 'mock_firebase_id_token',
+      );
+
+      final result = await service.extractMedicalJson(
+        fileName: 'rx.jpg',
+        fileSizeBytes: 4,
+        fileBytes: Uint8List.fromList([1, 2, 3, 4]),
+      );
+
+      expect(capturedUri.toString(), equals('https://smart-medi-xi.vercel.app/api/gemini'));
+      expect(capturedAuthHeader, equals('Bearer mock_firebase_id_token'));
+      expect(result['blood_group'], equals('B+'));
+
+      GeminiAiService.resetSessionState();
+    });
+
+    testWidgets('PROD-02: StaffDashboardScreen renders Dispatched Sick Leave Notices and metrics', (tester) async {
+      const headState = AuthState(
+        status: AuthStatus.authenticated,
+        userProfile: UserProfile(
+          uid: 'head-cse',
+          email: 'head.cse@baust.edu.bd',
+          displayName: 'Dr. Md Nakib Hayat Chowdhury',
+          role: 'staff',
+          designation: 'Head of Department (CSE)',
+          department: 'Computer Science & Engineering (CSE)',
+          accessLevel: 'Head of Department',
+        ),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            authControllerProvider.overrideWith(() => _MockQaAuthNotifier(headState)),
+          ],
+          child: const MaterialApp(home: StaffDashboardScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Faculty & Advisor Portal'), findsOneWidget);
+      expect(find.text('Sick Leaves'), findsOneWidget);
+      expect(find.text('DISPATCHED SICK LEAVE NOTICES (0)'), findsOneWidget);
     });
   });
 }

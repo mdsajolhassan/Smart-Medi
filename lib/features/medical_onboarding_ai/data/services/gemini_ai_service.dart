@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
@@ -622,8 +624,30 @@ String get geminiApiKey =>
 
 class GeminiAiService {
   final http.Client? httpClient;
+  final Uri? proxyUriOverride;
+  final Future<String?> Function()? idTokenProvider;
 
-  GeminiAiService({this.httpClient});
+  GeminiAiService({
+    this.httpClient,
+    this.proxyUriOverride,
+    this.idTokenProvider,
+  });
+
+  static const String configuredProxyUrl = String.fromEnvironment(
+    'GEMINI_PROXY_URL',
+    defaultValue: '',
+  );
+
+  Uri? _resolveProxyUri() {
+    if (proxyUriOverride != null) return proxyUriOverride;
+    if (configuredProxyUrl.trim().isNotEmpty) {
+      return Uri.tryParse(configuredProxyUrl.trim());
+    }
+    if (kIsWeb && Uri.base.scheme.startsWith('http')) {
+      return Uri.base.resolve('/api/gemini');
+    }
+    return null;
+  }
 
   /// Default fallback API keys loaded from environment variables using flutter_dotenv
   static List<String> get _defaultFallbackKeys {
@@ -1394,25 +1418,36 @@ Required JSON Schema:
 
     final List<String> activeKeys = GeminiAiService.geminiApiKeys;
     final int totalKeys = activeKeys.length;
+    final Uri? proxyUri = _resolveProxyUri();
 
     debugPrint('═══════════════════════════════════════════════════════════');
     debugPrint('🔬 [GeminiAiService] ── ANALYSIS REQUEST STARTED ──');
     debugPrint('   File: "$fileName" ($fileSizeBytes bytes, MIME: $mimeType)');
     debugPrint('   Base64 payload size: ${base64Data.length} chars');
     debugPrint('   API Keys loaded: $totalKeys');
+    debugPrint('   Server proxy configured: ${proxyUri != null}');
     debugPrint('   Model chain: $modelChain');
     debugPrint('   Dead keys this session: ${_deadKeys.length}');
     debugPrint('   Unavailable models this session: $_unavailableModels');
     debugPrint('═══════════════════════════════════════════════════════════');
 
+    // On production web (or whenever no client API keys are bundled), route through
+    // the authenticated server-side proxy so keys are never shipped to the browser.
+    if (proxyUri != null && (totalKeys == 0 || (kIsWeb && !kDebugMode))) {
+      return _callServerProxy(
+        proxyUri: proxyUri,
+        fileName: fileName,
+        mimeType: mimeType,
+        base64Data: base64Data,
+      );
+    }
+
     if (totalKeys == 0) {
-      debugPrint('❌ [GeminiAiService] FATAL: Zero API keys loaded! Check your .env file.');
-      debugPrint('   dotenv.isInitialized: ${dotenv.isInitialized}');
-      debugPrint('   Hint: .env must contain GEMINI_API_KEY_1=your_real_key_here');
+      debugPrint('❌ [GeminiAiService] FATAL: Zero API keys loaded and no server proxy configured.');
       throw GeminiApiException(
         statusCode: 503,
         userMessage: allFailFriendlyMessage,
-        technicalDetails: 'No API keys configured. Add real Gemini API keys to .env file.',
+        technicalDetails: 'No API keys or server proxy configured.',
       );
     }
 
@@ -1627,6 +1662,87 @@ Required JSON Schema:
       userMessage: allFailFriendlyMessage,
       technicalDetails: kDebugMode ? lastFailureBody : null,
     );
+  }
+
+  Future<Map<String, dynamic>> _callServerProxy({
+    required Uri proxyUri,
+    required String fileName,
+    required String mimeType,
+    required String base64Data,
+  }) async {
+    String? idToken;
+    try {
+      if (idTokenProvider != null) {
+        idToken = await idTokenProvider!();
+      } else if (Firebase.apps.isNotEmpty) {
+        idToken = await FirebaseAuth.instance.currentUser?.getIdToken();
+      }
+    } catch (e) {
+      debugPrint('[GeminiAiService] Failed to obtain Firebase ID token: $e');
+    }
+
+    if (idToken == null || idToken.trim().isEmpty) {
+      throw GeminiApiException(
+        statusCode: 401,
+        userMessage: 'Please sign in with a verified account to use AI document scanning.',
+      );
+    }
+
+    final client = httpClient ?? http.Client();
+    final timeoutDuration = mimeType == 'application/pdf'
+        ? const Duration(seconds: 70)
+        : const Duration(seconds: 55);
+
+    try {
+      final response = await client
+          .post(
+            proxyUri,
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $idToken',
+            },
+            body: jsonEncode({
+              'fileName': fileName,
+              'mimeType': mimeType,
+              'base64Data': base64Data,
+              'systemPrompt': systemPrompt,
+            }),
+          )
+          .timeout(timeoutDuration);
+
+      if (response.statusCode == 200) {
+        return _parseGeminiJsonResponse(response.body);
+      }
+
+      if (response.statusCode == 401) {
+        throw GeminiApiException(
+          statusCode: 401,
+          userMessage: 'Session expired or email not verified. Please sign in again.',
+        );
+      }
+
+      throw GeminiApiException(
+        statusCode: response.statusCode,
+        userMessage: allFailFriendlyMessage,
+        technicalDetails: kDebugMode ? response.body : null,
+      );
+    } on TimeoutException {
+      throw GeminiApiException(
+        statusCode: 504,
+        userMessage: allFailFriendlyMessage,
+        technicalDetails: 'Server AI proxy request timed out.',
+      );
+    } on http.ClientException catch (e) {
+      throw GeminiApiException(
+        statusCode: 503,
+        userMessage: allFailFriendlyMessage,
+        technicalDetails: kDebugMode ? e.toString() : null,
+      );
+    } finally {
+      if (httpClient == null) {
+        client.close();
+      }
+    }
   }
 
   static Duration _parseCooldownDuration(String responseBody) {
