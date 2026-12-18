@@ -1711,7 +1711,26 @@ Required JSON Schema:
           .timeout(timeoutDuration);
 
       if (response.statusCode == 200) {
-        return _parseGeminiJsonResponse(response.body);
+        final contentType = (response.headers['content-type'] ?? '').toLowerCase();
+        final trimmed = response.body.trimLeft();
+        if (contentType.contains('text/html') || trimmed.startsWith('<!DOCTYPE') || trimmed.startsWith('<html')) {
+          throw GeminiApiException(
+            statusCode: 503,
+            userMessage: allFailFriendlyMessage,
+            technicalDetails: 'Server AI proxy returned HTML instead of JSON.',
+          );
+        }
+        try {
+          return _parseGeminiJsonResponse(response.body);
+        } on GeminiApiException {
+          rethrow;
+        } catch (e) {
+          throw GeminiApiException(
+            statusCode: 502,
+            userMessage: allFailFriendlyMessage,
+            technicalDetails: kDebugMode ? e.toString() : null,
+          );
+        }
       }
 
       if (response.statusCode == 401) {

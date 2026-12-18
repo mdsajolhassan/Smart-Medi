@@ -15,15 +15,44 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 const CERT_ENDPOINT =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const ALLOWED_ORIGINS = new Set([
+  'https://smart-medi-xi.vercel.app',
+  'https://smart-medi-b25ef.web.app',
+  'https://smart-medi-b25ef.firebaseapp.com',
+]);
 
 let cachedCerts = null;
 let certsExpiresAt = 0;
 
-function jsonResponse(body, status = 200) {
+function corsHeaders(request) {
+  const origin = request?.headers?.get('origin') || '';
+  const allowOrigin = ALLOWED_ORIGINS.has(origin)
+    ? origin
+    : 'https://smart-medi-xi.vercel.app';
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Vary': 'Origin',
+  };
+}
+
+function jsonResponse(body, status = 200, request = null) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...corsHeaders(request),
+    },
+  });
+}
+
+export async function OPTIONS(request) {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      ...corsHeaders(request),
       'Cache-Control': 'no-store',
     },
   });
@@ -129,31 +158,31 @@ export async function POST(request) {
   try {
     const authHeader = request.headers.get('authorization') || '';
     if (!authHeader.startsWith('Bearer ')) {
-      return jsonResponse({ error: 'Authentication required.' }, 401);
+      return jsonResponse({ error: 'Authentication required.' }, 401, request);
     }
     const idToken = authHeader.slice(7).trim();
     if (!idToken) {
-      return jsonResponse({ error: 'Empty authorization token.' }, 401);
+      return jsonResponse({ error: 'Empty authorization token.' }, 401, request);
     }
 
     try {
       await verifyFirebaseIdToken(idToken);
     } catch (authErr) {
       console.error('[api/gemini] Auth verification failed:', authErr.message);
-      return jsonResponse({ error: 'Unauthorized session. Please sign in again.' }, 401);
+      return jsonResponse({ error: 'Unauthorized session. Please sign in again.' }, 401, request);
     }
 
     const keys = resolveServerApiKeys();
     if (keys.length === 0) {
       console.error('[api/gemini] No server-side GEMINI_API_KEY* environment variables configured.');
-      return jsonResponse({ error: 'AI service is not configured on the server.' }, 503);
+      return jsonResponse({ error: 'AI service is not configured on the server.' }, 503, request);
     }
 
     let reqBody;
     try {
       reqBody = await request.json();
     } catch {
-      return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+      return jsonResponse({ error: 'Invalid JSON request body.' }, 400, request);
     }
 
     const { mimeType, base64Data, systemPrompt, model: requestedModel } = reqBody || {};
@@ -166,7 +195,7 @@ export async function POST(request) {
       typeof systemPrompt !== 'string' ||
       systemPrompt.trim().length === 0
     ) {
-      return jsonResponse({ error: 'Invalid document payload or unsupported file type.' }, 400);
+      return jsonResponse({ error: 'Invalid document payload or unsupported file type.' }, 400, request);
     }
 
     const modelsToTry =
@@ -231,6 +260,7 @@ export async function POST(request) {
                 'Content-Type': 'application/json; charset=utf-8',
                 'Cache-Control': 'no-store',
                 'X-SmartMedi-Model': model,
+                ...corsHeaders(request),
               },
             });
           }
@@ -255,9 +285,10 @@ export async function POST(request) {
     return jsonResponse(
       { error: 'AI service is temporarily unavailable across configured models.' },
       lastStatus === 429 ? 429 : 503,
+      request,
     );
   } catch (err) {
     console.error('[api/gemini] Unexpected server failure:', err);
-    return jsonResponse({ error: 'Internal AI proxy error.' }, 500);
+    return jsonResponse({ error: 'Internal AI proxy error.' }, 500, request);
   }
 }
