@@ -7,6 +7,7 @@ import '../../../emergency_sos/presentation/screens/sos_screen.dart';
 import '../../../medical_operations/data/models/prescription_model.dart';
 import '../../../medical_operations/data/services/prescription_pdf_service.dart';
 import '../../../medical_operations/presentation/screens/new_prescription_screen.dart';
+import '../widgets/doctor_allergies_banner.dart';
 
 /// Clinical Timeline Entry Model representing individual chronological milestones
 class ClinicalTimelineEntry {
@@ -64,6 +65,13 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  bool _isSelfReportedRecord(Map<String, dynamic>? data) {
+    if (data == null) return false;
+    if (data['entrySource']?.toString() == 'self_reported') return true;
+    final src = (data['bloodGroupSource'] ?? '').toString().toLowerCase();
+    return src.contains('self-reported');
   }
 
   List<ClinicalTimelineEntry> _buildChronologicalTimeline(
@@ -135,9 +143,11 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
           final String docStr = (m['doctor']?.toString().trim().isNotEmpty ?? false)
               ? m['doctor'].toString().trim()
               : '';
+          final isSelf = _isSelfReportedRecord(data);
+          final String baseSource = isSelf ? 'Self-reported medication' : 'AI-extracted from uploaded document';
           final String doctorOrFacility = docStr.isNotEmpty
-              ? 'AI-extracted from uploaded document ($docStr)'
-              : 'AI-extracted from uploaded document';
+              ? '$baseSource ($docStr)'
+              : baseSource;
 
           entries.add(
             ClinicalTimelineEntry(
@@ -415,6 +425,7 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
         prescriptionsStream = FirebaseFirestore.instance
             .collection('prescriptions')
             .where('studentUid', isEqualTo: targetUid)
+            .limit(100)
             .snapshots()
             .map((snap) {
               final list = snap.docs.map((doc) => PrescriptionModel.fromSnapshot(doc)).toList();
@@ -442,7 +453,13 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
         stream: prescriptionsStream,
         builder: (context, rxSnap) {
           final rxList = rxSnap.data ?? widget.initialPrescriptions ?? const [];
-          return _buildScaffold(context, targetUser, widget.initialData, rxList);
+          return _buildScaffoldWithError(
+            context,
+            targetUser,
+            widget.initialData,
+            rxList,
+            streamError: rxSnap.hasError ? '${rxSnap.error}' : null,
+          );
         },
       );
     }
@@ -457,18 +474,33 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
         final data = historySnap.data?.data() ?? widget.initialData;
 
         if (widget.initialPrescriptions != null) {
-          return _buildScaffold(context, targetUser, data, widget.initialPrescriptions!);
+          return _buildScaffoldWithError(
+            context,
+            targetUser,
+            data,
+            widget.initialPrescriptions!,
+            streamError: historySnap.hasError ? '${historySnap.error}' : null,
+          );
         }
 
         if (prescriptionsStream == null) {
-          return _buildScaffold(context, targetUser, data, const []);
+          return _buildScaffoldWithError(
+            context,
+            targetUser,
+            data,
+            const [],
+            streamError: historySnap.hasError ? '${historySnap.error}' : null,
+          );
         }
 
         return StreamBuilder<List<PrescriptionModel>>(
           stream: prescriptionsStream,
           builder: (context, rxSnap) {
             final rxList = rxSnap.data ?? const [];
-            return _buildScaffold(context, targetUser, data, rxList);
+            final err = historySnap.hasError
+                ? '${historySnap.error}'
+                : (rxSnap.hasError ? '${rxSnap.error}' : null);
+            return _buildScaffoldWithError(context, targetUser, data, rxList, streamError: err);
           },
         );
       },
@@ -481,6 +513,22 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
     Map<String, dynamic>? data, [
     List<PrescriptionModel> digitalPrescriptions = const [],
   ]) {
+    return _buildScaffoldWithError(
+      context,
+      user,
+      data,
+      digitalPrescriptions,
+      streamError: null,
+    );
+  }
+
+  Widget _buildScaffoldWithError(
+    BuildContext context,
+    UserProfile? user,
+    Map<String, dynamic>? data,
+    List<PrescriptionModel> digitalPrescriptions, {
+    String? streamError,
+  }) {
     final allEntries = _buildChronologicalTimeline(data, user, digitalPrescriptions);
 
     final filteredEntries = allEntries.where((entry) {
@@ -550,14 +598,32 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            // Stream Error Banner (if any Firestore read failed)
+            if (streamError != null) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade50,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.red.shade200),
+                ),
+                child: Text(
+                  'Notice loading full records: $streamError',
+                  style: const TextStyle(fontSize: 12, color: BaustColors.emergencyRed),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+
             // Top Red Known Allergies Banner (Always shown in Doctor View)
             if (widget.isDoctorView) ...[
-              _buildDoctorAllergiesBanner(data, widget.patientProfile),
+              DoctorAllergiesBanner(data: data, patientProfile: widget.patientProfile),
               const SizedBox(height: 16),
             ],
 
             // Patient Identification Banner
-            _buildPatientDossierBanner(user),
+            _buildPatientDossierBanner(user, data),
 
             const SizedBox(height: 16),
 
@@ -650,20 +716,25 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Row(
-                  children: [
-                    Icon(Icons.timeline, color: BaustColors.primaryNavy, size: 20),
-                    SizedBox(width: 8),
-                    Text(
-                      'A-TO-Z CHRONOLOGICAL CLINICAL TIMELINE',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 1,
-                        color: BaustColors.primaryNavy,
+                const Expanded(
+                  child: Row(
+                    children: [
+                      Icon(Icons.timeline, color: BaustColors.primaryNavy, size: 20),
+                      SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          'A-TO-Z CHRONOLOGICAL CLINICAL TIMELINE',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1,
+                            color: BaustColors.primaryNavy,
+                          ),
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
                 Text(
                   '${filteredEntries.length} Records',
@@ -717,7 +788,11 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
                 itemBuilder: (context, index) {
                   final item = filteredEntries[index];
                   final isLast = index == filteredEntries.length - 1;
-                  return _buildTimelineItem(item, isLast);
+                  return _buildTimelineItem(
+                    item,
+                    isLast,
+                    isSelfReported: _isSelfReportedRecord(data),
+                  );
                 },
               ),
 
@@ -728,7 +803,7 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
     );
   }
 
-  Widget _buildPatientDossierBanner(UserProfile? user) {
+  Widget _buildPatientDossierBanner(UserProfile? user, Map<String, dynamic>? data) {
     final String blood = (user?.bloodGroup != null && user!.bloodGroup!.trim().isNotEmpty)
         ? user.bloodGroup!.trim()
         : 'Not found - confirm with patient';
@@ -851,12 +926,20 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                                 decoration: BoxDecoration(
-                                  color: Colors.amber.shade900,
+                                  color: (user?.bloodGroupVerified == true ||
+                                          widget.patientProfile?['bloodGroupVerified'] == true ||
+                                          data?['bloodGroupVerified'] == true)
+                                      ? BaustColors.successGreen
+                                      : Colors.amber.shade900,
                                   borderRadius: BorderRadius.circular(4),
                                 ),
-                                child: const Text(
-                                  'Unverified',
-                                  style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                                child: Text(
+                                  (user?.bloodGroupVerified == true ||
+                                          widget.patientProfile?['bloodGroupVerified'] == true ||
+                                          data?['bloodGroupVerified'] == true)
+                                      ? 'Verified'
+                                      : 'Unverified',
+                                  style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
                                 ),
                               ),
                             ],
@@ -896,11 +979,15 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
                 color: widget.isDoctorView ? Colors.amber.shade400 : BaustColors.successGreen,
               ),
               const SizedBox(width: 6),
-              Text(
-                widget.isDoctorView
-                    ? 'AI-extracted, unverified - confirm with patient'
-                    : 'BAUST Institutional Medical Center Verified Health Record',
-                style: const TextStyle(color: Colors.white70, fontSize: 11),
+              Expanded(
+                child: Text(
+                  widget.isDoctorView
+                      ? (_isSelfReportedRecord(data)
+                          ? 'Self-reported, unverified - confirm with patient'
+                          : 'AI-extracted, unverified - confirm with patient')
+                      : 'BAUST Institutional Medical Center Verified Health Record',
+                  style: const TextStyle(color: Colors.white70, fontSize: 11),
+                ),
               ),
             ],
           ),
@@ -956,7 +1043,11 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
     );
   }
 
-  Widget _buildTimelineItem(ClinicalTimelineEntry item, bool isLast) {
+  Widget _buildTimelineItem(
+    ClinicalTimelineEntry item,
+    bool isLast, {
+    bool isSelfReported = false,
+  }) {
     return IntrinsicHeight(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1114,9 +1205,11 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(color: Colors.amber.shade200),
                       ),
-                      child: const Text(
-                        'AI-extracted, unverified - confirm with patient',
-                        style: TextStyle(
+                      child: Text(
+                        isSelfReported
+                            ? 'Self-reported, unverified - confirm with patient'
+                            : 'AI-extracted, unverified - confirm with patient',
+                        style: const TextStyle(
                           fontSize: 10,
                           fontWeight: FontWeight.w600,
                           color: Color(0xFF78350F),
@@ -1141,6 +1234,12 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
           allergies.add(a.toString().trim());
         }
       }
+    } else if (widget.patientProfile?['criticalFlags'] is List) {
+      for (final a in (widget.patientProfile!['criticalFlags'] as List)) {
+        if (a != null && a.toString().trim().isNotEmpty) {
+          allergies.add(a.toString().trim());
+        }
+      }
     }
 
     Navigator.push(
@@ -1158,6 +1257,11 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
           knownAllergies: allergies,
           studentDepartment: user?.department ?? widget.patientProfile?['department']?.toString(),
           studentBloodGroup: user?.bloodGroup ?? widget.patientProfile?['bloodGroup']?.toString(),
+          allergySource: data?['bloodGroupSource']?.toString() ??
+              (_isSelfReportedRecord(data) ? 'Self-reported, unverified' : null),
+          isBloodGroupVerified: user?.bloodGroupVerified == true ||
+              widget.patientProfile?['bloodGroupVerified'] == true ||
+              data?['bloodGroupVerified'] == true,
         ),
       ),
     );
@@ -1183,20 +1287,25 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  const Icon(Icons.medication, color: BaustColors.primaryArmyGreen, size: 20),
-                  const SizedBox(width: 8),
-                  Text(
-                    'PRESCRIPTIONS ISSUED (${prescriptions.length})',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 0.8,
-                      color: BaustColors.textDark,
+              Expanded(
+                child: Row(
+                  children: [
+                    const Icon(Icons.medication, color: BaustColors.primaryArmyGreen, size: 20),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        'PRESCRIPTIONS ISSUED (${prescriptions.length})',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.8,
+                          color: BaustColors.textDark,
+                        ),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               if (widget.isDoctorView)
                 ElevatedButton.icon(
@@ -1337,87 +1446,6 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
               icon: const Icon(Icons.print_outlined, size: 14),
               label: const Text('Print / Save PDF', style: TextStyle(fontSize: 11)),
               onPressed: () => PrescriptionPdfService.printOrShare(enrichedRx),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDoctorAllergiesBanner(Map<String, dynamic>? data, Map<String, dynamic>? patientProfile) {
-    final List<String> allergies = [];
-    if (data != null && data['knownAllergies'] is List) {
-      allergies.addAll(
-        (data['knownAllergies'] as List)
-            .map((e) => e.toString().trim())
-            .where((s) => s.isNotEmpty),
-      );
-    }
-    if (allergies.isEmpty && patientProfile != null && patientProfile['criticalFlags'] is List) {
-      allergies.addAll(
-        (patientProfile['criticalFlags'] as List)
-            .map((e) => e.toString().trim())
-            .where((s) => s.isNotEmpty),
-      );
-    }
-
-    final bool hasAllergies = allergies.isNotEmpty;
-    final String allergiesText = hasAllergies
-        ? allergies.join(', ')
-        : 'Not found - confirm with patient';
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: BaustColors.emergencyRed,
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: [
-          BoxShadow(
-            color: BaustColors.emergencyRed.withValues(alpha: 0.35),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Icon(Icons.warning_amber_rounded, color: Colors.white, size: 30),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'CRITICAL MEDICAL ALERT — KNOWN ALLERGIES',
-                  style: TextStyle(
-                    color: Colors.white70,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 1.0,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  hasAllergies
-                      ? 'Known Allergies: $allergiesText'
-                      : 'Known allergies: Not found - confirm with patient',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                const Text(
-                  'Cross-check contraindications and verify directly with patient prior to prescribing.',
-                  style: TextStyle(
-                    color: Colors.white70,
-                    fontSize: 11,
-                  ),
-                ),
-              ],
             ),
           ),
         ],

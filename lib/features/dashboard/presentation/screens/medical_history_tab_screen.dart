@@ -6,12 +6,18 @@ import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../medical_onboarding_ai/presentation/screens/medical_onboarding_screen.dart';
 import '../../../medical_operations/data/models/prescription_model.dart';
 import '../../../medical_operations/data/services/prescription_pdf_service.dart';
+import '../widgets/manual_medical_history_modal.dart';
 import 'detailed_medical_history_screen.dart';
 
 class MedicalHistoryTabScreen extends ConsumerWidget {
   final bool showAppBar;
+  final Map<String, dynamic>? initialData;
 
-  const MedicalHistoryTabScreen({super.key, this.showAppBar = false});
+  const MedicalHistoryTabScreen({
+    super.key,
+    this.showAppBar = false,
+    this.initialData,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -38,6 +44,7 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
       prescriptionsStream = FirebaseFirestore.instance
           .collection('prescriptions')
           .where('studentUid', isEqualTo: user.uid)
+          .limit(100)
           .snapshots()
           .map((snap) {
             final list = snap.docs.map((doc) => PrescriptionModel.fromSnapshot(doc)).toList();
@@ -52,65 +59,52 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
       prescriptionsStream = null;
     }
 
-    final content = StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
       stream: historyStream,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
+        if (initialData == null && snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
           return const Center(
             child: CircularProgressIndicator(color: BaustColors.primaryArmyGreen),
           );
         }
 
-        final data = snapshot.data?.data();
+        final data = initialData ?? snapshot.data?.data();
 
+        final rawSource = (data?['bloodGroupSource'] ?? user.bloodGroupSource ?? '').toString().toLowerCase();
+        final bool isSelfReported = rawSource.contains('self-reported') ||
+            (data?['clinicalSummary']?.toString().toLowerCase().contains('self-reported') ?? false);
+        final bool isAiExtracted = data != null && data.isNotEmpty && !isSelfReported;
+        final String screenTitle = isAiExtracted ? 'AI Medical Summary' : 'Medical Summary';
+
+        Widget bodyContent;
         if (prescriptionsStream == null) {
-          return _buildContent(context, user, data, const []);
+          bodyContent = _buildContent(context, ref, user, data, const []);
+        } else {
+          bodyContent = StreamBuilder<List<PrescriptionModel>>(
+            stream: prescriptionsStream,
+            builder: (context, rxSnapshot) {
+              final rxList = rxSnapshot.data ?? const [];
+              return _buildContent(context, ref, user, data, rxList);
+            },
+          );
         }
 
-        return StreamBuilder<List<PrescriptionModel>>(
-          stream: prescriptionsStream,
-          builder: (context, rxSnapshot) {
-            final rxList = rxSnapshot.data ?? const [];
-            return _buildContent(context, user, data, rxList);
-          },
-        );
-      },
-    );
-
-    if (showAppBar) {
-      return Scaffold(
-        backgroundColor: BaustColors.surfaceBg,
-        appBar: AppBar(
-          leading: Builder(
-            builder: (context) {
-              final canPop = ModalRoute.of(context)?.canPop ?? false;
-              if (canPop) {
-                return IconButton(
-                  tooltip: 'Back',
-                  icon: const Icon(Icons.arrow_back),
-                  onPressed: () => Navigator.of(context).pop(),
-                );
-              }
-              return Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Image.asset(
-                  'assets/branding/smart_medi_icon_1024.png',
-                  height: 32,
-                  width: 32,
-                  fit: BoxFit.contain,
-                ),
-              );
-            },
-          ),
-          title: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Builder(
+        if (showAppBar) {
+          return Scaffold(
+            backgroundColor: BaustColors.surfaceBg,
+            appBar: AppBar(
+              leading: Builder(
                 builder: (context) {
                   final canPop = ModalRoute.of(context)?.canPop ?? false;
-                  if (!canPop) return const SizedBox.shrink();
+                  if (canPop) {
+                    return IconButton(
+                      tooltip: 'Back',
+                      icon: const Icon(Icons.arrow_back),
+                      onPressed: () => Navigator.of(context).pop(),
+                    );
+                  }
                   return Padding(
-                    padding: const EdgeInsets.only(right: 8.0),
+                    padding: const EdgeInsets.all(8.0),
                     child: Image.asset(
                       'assets/branding/smart_medi_icon_1024.png',
                       height: 32,
@@ -120,28 +114,61 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
                   );
                 },
               ),
-              const Flexible(
-                child: Text(
-                  'AI Medical Summary',
-                  overflow: TextOverflow.ellipsis,
-                ),
+              title: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Builder(
+                    builder: (context) {
+                      final canPop = ModalRoute.of(context)?.canPop ?? false;
+                      if (!canPop) return const SizedBox.shrink();
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 8.0),
+                        child: Image.asset(
+                          'assets/branding/smart_medi_icon_1024.png',
+                          height: 32,
+                          width: 32,
+                          fit: BoxFit.contain,
+                        ),
+                      );
+                    },
+                  ),
+                  Flexible(
+                    child: Text(
+                      screenTitle,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
               ),
-            ],
-          ),
-        ),
-        body: content,
-      );
-    }
+            ),
+            body: bodyContent,
+          );
+        }
 
-    return content;
+        return bodyContent;
+      },
+    );
   }
 
   Widget _buildContent(
     BuildContext context,
+    WidgetRef ref,
     UserProfile user,
     Map<String, dynamic>? data,
     List<PrescriptionModel> rxList,
   ) {
+    final rawSource = (data?['bloodGroupSource'] ?? user.bloodGroupSource ?? '').toString().toLowerCase();
+    final bool isSelfReported = rawSource.contains('self-reported') ||
+        (data?['clinicalSummary']?.toString().toLowerCase().contains('self-reported') ?? false);
+    final bool isAiExtracted = data != null && data.isNotEmpty && !isSelfReported;
+
+    final String headerTitle = isAiExtracted ? 'AI Medical Record' : 'Medical Record';
+    final String headerSubtitle = isAiExtracted
+        ? 'Multimodal clinical extraction powered by AI'
+        : (isSelfReported
+            ? 'Self-reported by student, not yet verified by a Medical Officer'
+            : 'Student clinical record and health profile');
+
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
       child: Column(
@@ -171,22 +198,22 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
                   ),
                 ),
                 const SizedBox(width: 14),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'AI Medical Record',
-                        style: TextStyle(
+                        headerTitle,
+                        style: const TextStyle(
                           color: Colors.white,
                           fontSize: 17,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
-                      SizedBox(height: 2),
+                      const SizedBox(height: 2),
                       Text(
-                        'Multimodal clinical extraction powered by Gemini',
-                        style: TextStyle(color: Colors.white70, fontSize: 11),
+                        headerSubtitle,
+                        style: const TextStyle(color: Colors.white70, fontSize: 11),
                       ),
                     ],
                   ),
@@ -234,16 +261,36 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
                       ),
                       const SizedBox(height: 6),
                       const Text(
-                        'Upload a doctor prescription, clinical record, or lab report to extract and store your critical medical profile.',
+                        'Upload a doctor prescription or enter your blood group and allergies manually to initialize your clinical profile.',
                         textAlign: TextAlign.center,
                         style: TextStyle(fontSize: 12, color: BaustColors.textMuted),
                       ),
                       const SizedBox(height: 18),
                       ElevatedButton.icon(
                         style: ElevatedButton.styleFrom(
+                          backgroundColor: BaustColors.primaryArmyGreen,
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          minimumSize: const Size(double.infinity, 44),
+                        ),
+                        icon: const Icon(Icons.edit_note),
+                        label: const Text('Enter Medical Details Manually'),
+                        onPressed: () {
+                          showManualMedicalHistoryModal(
+                            context: context,
+                            ref: ref,
+                            user: user,
+                            currentData: data,
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 10),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
                           backgroundColor: BaustColors.primaryNavy,
                           foregroundColor: Colors.white,
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          minimumSize: const Size(double.infinity, 44),
                         ),
                         icon: const Icon(Icons.history_edu),
                         label: const Text('View Detailed Medical History'),
@@ -262,6 +309,7 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
                           foregroundColor: BaustColors.primaryArmyGreen,
                           side: const BorderSide(color: BaustColors.primaryArmyGreen),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          minimumSize: const Size(double.infinity, 44),
                         ),
                         icon: const Icon(Icons.document_scanner),
                         label: const Text('Start AI Medical Onboarding'),
@@ -276,7 +324,42 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
                   ),
                 ),
               ] else ...[
-                // Clinical Summary Card
+                // Clinical Summary Card with Edit/Self-Report action
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'CLINICAL PROFILE OVERVIEW',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.8,
+                          color: BaustColors.primaryNavy,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.edit_note, size: 18),
+                      label: const Text(
+                        'Edit / Self-Report',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      style: TextButton.styleFrom(foregroundColor: BaustColors.primaryArmyGreen),
+                      onPressed: () {
+                        showManualMedicalHistoryModal(
+                          context: context,
+                          ref: ref,
+                          user: user,
+                          currentData: data,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+
                 _buildSectionCard(
                   title: 'CLINICAL SUMMARY',
                   icon: Icons.summarize_outlined,
@@ -328,7 +411,9 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
                             Text(
                               data['bloodGroupVerified'] == true
                                   ? 'Verified by Medical Officer'
-                                  : 'Unverified (Clinical AI extraction)',
+                                  : ((data['bloodGroupSource']?.toString().toLowerCase().contains('self-reported') ?? false)
+                                      ? 'Unverified – confirm with patient'
+                                      : 'Unverified (AI-extracted) – confirm with patient'),
                               style: TextStyle(
                                 fontSize: 11,
                                 color: data['bloodGroupVerified'] == true ? BaustColors.successGreen : Colors.amber.shade800,

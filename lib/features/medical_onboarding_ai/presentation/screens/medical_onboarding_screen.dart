@@ -192,17 +192,16 @@ class _MedicalOnboardingScreenState extends ConsumerState<MedicalOnboardingScree
         _currentStep = OnboardingStep.selectDocument;
       });
       _startCooldownTimer(30);
-      final friendlyMsg = GeminiAiService.mapErrorToUserFriendlyMessage(e);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
+        const SnackBar(
           backgroundColor: BaustColors.emergencyRed,
-          duration: const Duration(seconds: 6),
+          duration: Duration(seconds: 6),
           content: Row(
             children: [
-              const Icon(Icons.error_outline, color: Colors.white),
-              const SizedBox(width: 8),
+              Icon(Icons.error_outline, color: Colors.white),
+              SizedBox(width: 8),
               Expanded(
-                child: Text(friendlyMsg),
+                child: Text('AI service is temporarily unavailable. You can skip this step and enter your medical history manually.'),
               ),
             ],
           ),
@@ -211,26 +210,86 @@ class _MedicalOnboardingScreenState extends ConsumerState<MedicalOnboardingScree
     }
   }
 
+  Future<void> _showSkipOrEmptyRecordDialog() async {
+    final shouldSkip = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.assignment_turned_in_outlined, color: BaustColors.primaryArmyGreen),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Continue without Past Records?',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: const Text(
+          'You can complete onboarding now without past physical medical documents. '
+          'Your profile will be initialized with a clean clinical record, activating campus Emergency SOS immediately.\n\n'
+          'You can add records, update your blood group, or upload past prescriptions at any time later.',
+          style: TextStyle(fontSize: 13, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('CANCEL'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: BaustColors.primaryArmyGreen,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('CONFIRM & CONTINUE'),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldSkip == true) {
+      await _saveAndContinue();
+    }
+  }
+
   Future<void> _saveAndContinue() async {
     setState(() => _currentStep = OnboardingStep.completing);
 
-    await ref.read(authControllerProvider.notifier).completeOnboarding(
-          medicalData: _extractedData,
-        );
+    try {
+      await ref.read(authControllerProvider.notifier).completeOnboarding(
+            medicalData: _extractedData,
+          );
 
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        backgroundColor: BaustColors.successGreen,
-        content: Row(
-          children: [
-            Icon(Icons.check_circle, color: Colors.white),
-            SizedBox(width: 8),
-            Text('Medical Onboarding Complete! Emergency SOS activated.'),
-          ],
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: BaustColors.successGreen,
+          content: Row(
+            children: [
+              Icon(Icons.check_circle, color: Colors.white),
+              SizedBox(width: 8),
+              Expanded(child: Text('Medical Onboarding Complete! Emergency SOS activated.')),
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _currentStep = _extractedData != null
+            ? OnboardingStep.reviewSummary
+            : OnboardingStep.selectDocument;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: BaustColors.emergencyRed,
+          content: Text('Failed to save onboarding record: $e'),
+        ),
+      );
+    }
   }
 
   @override
@@ -301,7 +360,7 @@ class _MedicalOnboardingScreenState extends ConsumerState<MedicalOnboardingScree
                 ),
                 SizedBox(height: 2),
                 Text(
-                  'Upload clinical documents for automated Gemini 2.0 extraction.',
+                  'Upload clinical documents for automated AI extraction.',
                   style: TextStyle(fontSize: 12, color: BaustColors.textMuted),
                 ),
               ],
@@ -467,10 +526,27 @@ class _MedicalOnboardingScreenState extends ConsumerState<MedicalOnboardingScree
           label: Text(
             _retryCooldownSeconds > 0
                 ? 'TRY AGAIN (${_retryCooldownSeconds}s)'
-                : 'ANALYZE WITH GEMINI AI',
+                : 'ANALYZE WITH AI',
             style: const TextStyle(fontWeight: FontWeight.bold, letterSpacing: 0.8),
           ),
           onPressed: _retryCooldownSeconds > 0 ? null : _startAiAnalysis,
+        ),
+
+        const SizedBox(height: 12),
+
+        OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(
+            foregroundColor: BaustColors.textMuted,
+            side: BorderSide(color: Colors.grey.shade400),
+            minimumSize: const Size(double.infinity, 48),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+          label: const Text(
+            'NO PAST DOCUMENTS? CONTINUE / SKIP',
+            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+          ),
+          onPressed: _showSkipOrEmptyRecordDialog,
         ),
       ],
     );
@@ -480,7 +556,7 @@ class _MedicalOnboardingScreenState extends ConsumerState<MedicalOnboardingScree
     final stages = [
       'Preparing document for processing...',
       'Uploading binary to secure medical storage...',
-      'Gemini 2.0 Flash analyzing handwriting and diagnoses...',
+      'AI analyzing handwriting and diagnoses...',
       'Structuring clinical issues and active medications...',
     ];
 

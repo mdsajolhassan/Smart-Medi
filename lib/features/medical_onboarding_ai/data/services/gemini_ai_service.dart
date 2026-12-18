@@ -743,7 +743,7 @@ class GeminiAiService {
 
   /// Friendly error message when all models and keys fail
   static const String allFailFriendlyMessage =
-      'AI service is temporarily unavailable. You can continue by filling the form manually.';
+      'AI service is temporarily unavailable. You can skip this step and enter your medical history manually.';
 
   /// Session state: keys marked dead for the current session (on 400, 401, 403)
   static final Set<String> _deadKeys = {};
@@ -1394,11 +1394,34 @@ Required JSON Schema:
 
     final List<String> activeKeys = GeminiAiService.geminiApiKeys;
     final int totalKeys = activeKeys.length;
+
+    debugPrint('═══════════════════════════════════════════════════════════');
+    debugPrint('🔬 [GeminiAiService] ── ANALYSIS REQUEST STARTED ──');
+    debugPrint('   File: "$fileName" ($fileSizeBytes bytes, MIME: $mimeType)');
+    debugPrint('   Base64 payload size: ${base64Data.length} chars');
+    debugPrint('   API Keys loaded: $totalKeys');
+    debugPrint('   Model chain: $modelChain');
+    debugPrint('   Dead keys this session: ${_deadKeys.length}');
+    debugPrint('   Unavailable models this session: $_unavailableModels');
+    debugPrint('═══════════════════════════════════════════════════════════');
+
     if (totalKeys == 0) {
+      debugPrint('❌ [GeminiAiService] FATAL: Zero API keys loaded! Check your .env file.');
+      debugPrint('   dotenv.isInitialized: ${dotenv.isInitialized}');
+      debugPrint('   Hint: .env must contain GEMINI_API_KEY_1=your_real_key_here');
       throw GeminiApiException(
         statusCode: 503,
         userMessage: allFailFriendlyMessage,
+        technicalDetails: 'No API keys configured. Add real Gemini API keys to .env file.',
       );
+    }
+
+    // Log key presence (first 8 chars only for security)
+    for (int k = 0; k < totalKeys; k++) {
+      final keyPreview = activeKeys[k].length > 8
+          ? '${activeKeys[k].substring(0, 8)}...'
+          : '(too short — invalid?)';
+      debugPrint('   Key #${k + 1}: $keyPreview (${activeKeys[k].length} chars)');
     }
 
     final client = httpClient ?? http.Client();
@@ -1443,7 +1466,7 @@ Required JSON Schema:
             continue;
           }
 
-          // 503 / 500 / 504 / timeout (25s) -> retry the same key up to 2 times (wait ~2s, then ~5s), then move to the next key, then the next model.
+          // 503 / 500 / 504 / timeout (60s) -> retry the same key up to 2 times (wait ~2s, then ~5s), then move to the next key, then the next model.
           const int maxSameKeyAttempts = 3; // 1 initial + 2 retries
           for (int attempt = 0; attempt < maxSameKeyAttempts; attempt++) {
             if (attempt == 1) {
@@ -1456,9 +1479,16 @@ Required JSON Schema:
               'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$currentKey',
             );
 
+            debugPrint('🌐 [GeminiAiService] HTTP POST → model="$model", keyIndex=$keyIndex, attempt=${attempt + 1}/$maxSameKeyAttempts');
+
             http.Response? response;
             bool isTimeout = false;
             bool isClientNetworkError = false;
+
+            // Adaptive timeout: 60s for PDFs (multi-page), 45s for images
+            final timeoutDuration = mimeType == 'application/pdf'
+                ? const Duration(seconds: 60)
+                : const Duration(seconds: 45);
 
             try {
               response = await client
@@ -1470,19 +1500,16 @@ Required JSON Schema:
                     },
                     body: jsonEncode(payload),
                   )
-                  .timeout(const Duration(seconds: 25));
+                  .timeout(timeoutDuration);
             } on TimeoutException {
               isTimeout = true;
-              if (kDebugMode) {
-                debugPrint('🔄 [GeminiAiService] Timeout (25s) on model "$model", key index $keyIndex (attempt ${attempt + 1}/$maxSameKeyAttempts)');
-              }
+              debugPrint('⏱️ [GeminiAiService] TIMEOUT (${timeoutDuration.inSeconds}s) on model "$model", key index $keyIndex (attempt ${attempt + 1}/$maxSameKeyAttempts)');
             } on http.ClientException catch (e) {
               isClientNetworkError = true;
-              if (kDebugMode) {
-                debugPrint('🔄 [GeminiAiService] ClientException on model "$model", key index $keyIndex: $e');
-              }
+              debugPrint('🔌 [GeminiAiService] ClientException on model "$model", key index $keyIndex: $e');
             } catch (e) {
               final errStr = e.toString().toLowerCase();
+              debugPrint('⚠️ [GeminiAiService] Unexpected exception: $e');
               if (errStr.contains('timeout') || errStr.contains('timed out')) {
                 isTimeout = true;
               } else {
@@ -1494,6 +1521,7 @@ Required JSON Schema:
             if (isTimeout || isClientNetworkError) {
               lastFailureStatusCode = isTimeout ? 504 : 503;
               lastFailureBody = isTimeout ? 'TimeoutException' : 'ClientException';
+              debugPrint('   → Transient failure (${isTimeout ? "timeout" : "network"}). ${attempt < maxSameKeyAttempts - 1 ? "Will retry..." : "Retries exhausted, moving to next key."}');
 
               if (attempt < maxSameKeyAttempts - 1) {
                 continue; // retry same key
@@ -1508,13 +1536,19 @@ Required JSON Schema:
             lastFailureStatusCode = statusCode;
             lastFailureBody = bodyStr;
 
-            if (kDebugMode) {
-              debugPrint('GeminiAiService: [Model: $model, Key Index: $keyIndex] HTTP Status: $statusCode');
+            // === ALWAYS print status code and response body summary ===
+            debugPrint('📡 [GeminiAiService] Response: HTTP $statusCode (model="$model", keyIndex=$keyIndex)');
+            if (statusCode != 200) {
+              // Print the full raw error body for diagnosis
+              debugPrint('📡 [GeminiAiService] ── RAW ERROR BODY START ──');
+              debugPrint(bodyStr.length > 1500 ? '${bodyStr.substring(0, 1500)}...(truncated)' : bodyStr);
+              debugPrint('📡 [GeminiAiService] ── RAW ERROR BODY END ──');
             }
 
             // 200 -> success, return.
             if (statusCode == 200) {
               _currentKeyIndex = keyIndex; // update working key
+              debugPrint('✅ [GeminiAiService] SUCCESS on model="$model", keyIndex=$keyIndex (response: ${bodyStr.length} bytes)');
               return _parseGeminiJsonResponse(bodyStr);
             }
 
@@ -1579,6 +1613,15 @@ Required JSON Schema:
 
     // If everything fails, show: "AI service is temporarily unavailable. You can continue by filling the form manually." and keep the manual form fully usable.
     _currentKeyIndex = 0;
+
+    debugPrint('═══════════════════════════════════════════════════════════');
+    debugPrint('❌ [GeminiAiService] ── ALL MODELS & KEYS EXHAUSTED ──');
+    debugPrint('   Last HTTP status: $lastFailureStatusCode');
+    debugPrint('   Dead keys: ${_deadKeys.length}/${activeKeys.length}');
+    debugPrint('   Unavailable models: $_unavailableModels');
+    debugPrint('   Last error body: ${(lastFailureBody ?? "null").length > 500 ? "${lastFailureBody!.substring(0, 500)}..." : lastFailureBody}');
+    debugPrint('═══════════════════════════════════════════════════════════');
+
     throw GeminiApiException(
       statusCode: lastFailureStatusCode ?? 503,
       userMessage: allFailFriendlyMessage,
