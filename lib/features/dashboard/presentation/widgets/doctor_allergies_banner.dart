@@ -31,7 +31,8 @@ class DoctorAllergiesBanner extends StatelessWidget {
     }
 
     final rawSource = (data?['bloodGroupSource'] ?? patientProfile?['bloodGroupSource'] ?? '').toString().toLowerCase();
-    final bool isSelfReported = rawSource.contains('self-reported') ||
+    final bool isSelfReported = data?['entrySource']?.toString() == 'self_reported' ||
+        rawSource.contains('self-reported') ||
         (data?['clinicalSummary']?.toString().toLowerCase().contains('self-reported') ?? false);
     final String source = isSelfReported ? 'Self-reported, unverified' : 'AI-extracted, unverified';
 

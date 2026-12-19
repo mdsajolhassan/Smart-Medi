@@ -6,11 +6,14 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/services/campus_config_service.dart';
 import '../../../../core/services/fcm_notification_service.dart';
+import '../../../../core/utils/date_format_utils.dart';
 import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../../core/widgets/smart_medi_drawer.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../blood_bank/presentation/screens/blood_donor_directory.dart';
+import '../../data/services/sick_leave_pdf_service.dart';
 import '../controllers/patient_checkin_controller.dart';
 import 'patient_checkin_log_screen.dart';
 import 'patient_lookup_screen.dart';
@@ -162,6 +165,9 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
             'endDate': data['endDate'] ?? '',
             'diagnosis': data['diagnosis'] ?? '',
             'doctorNote': data['doctorNote'] ?? '',
+            'doctorName': data['doctorName'] ?? 'Medical Officer',
+            'doctorDesignation': data['doctorDesignation'] ?? 'BAUST Medical Center',
+            'createdAt': data['createdAt'],
             'headOfDept': data['headOfDept'] ?? '',
             'status': data['status'] ?? 'APPROVED & DISPATCHED',
           });
@@ -398,7 +404,7 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
             final now = DateTime.now();
             final endDate = now.add(Duration(days: selectedDays));
             final dateRangeStr =
-                '${now.day}/${now.month}/${now.year} to ${endDate.day}/${endDate.month}/${endDate.year}';
+                '${DateFormatUtils.formatDate(now)} to ${DateFormatUtils.formatDate(endDate)}';
 
             return Container(
               padding: EdgeInsets.only(
@@ -618,9 +624,8 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              'Automated Academic Dispatch: Submitting this leave will instantly notify '
-                              'the Head of Department (Dr. Md Nakib Hayat Chowdhury, 01769675560) '
-                              'with a certified digital leave slip.',
+                              'Automated Academic Dispatch: Submitting this leave certificate updates '
+                              'the student medical record and notifies the Head of Department ($selectedDept).',
                               style: TextStyle(
                                 fontSize: 11,
                                 color: Colors.brown.shade900,
@@ -670,6 +675,17 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
 
                         final leaveId =
                             'SL-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
+                        final currentDoctor = ref.read(authControllerProvider).userProfile;
+                        final doctorUid = (Firebase.apps.isNotEmpty
+                                ? FirebaseAuth.instance.currentUser?.uid
+                                : null) ??
+                            currentDoctor?.uid ??
+                            'doctor_uid';
+                        final doctorName = currentDoctor?.displayName ?? 'Medical Officer';
+                        final doctorDesignation = (currentDoctor?.designation?.trim().isNotEmpty == true)
+                            ? currentDoctor!.designation!.trim()
+                            : 'Medical Officer';
+
                         final newLeave = {
                           'leaveId': leaveId,
                           'studentId': initialStudentId ?? '',
@@ -677,10 +693,13 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                           'studentRoll': studentRoll,
                           'department': selectedDept,
                           'days': selectedDays,
-                          'startDate': '${now.day}/${now.month}/${now.year}',
-                          'endDate': '${endDate.day}/${endDate.month}/${endDate.year}',
+                          'startDate': DateFormatUtils.formatDate(now),
+                          'endDate': DateFormatUtils.formatDate(endDate),
                           'diagnosis': diagnosis,
                           'doctorNote': note,
+                          'doctorUid': doctorUid,
+                          'doctorName': doctorName,
+                          'doctorDesignation': doctorDesignation,
                           'headOfDept': 'Head of Department ($selectedDept)',
                           'status': 'APPROVED & DISPATCHED',
                         };
@@ -1833,6 +1852,8 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
   }
 
   Widget _buildQueueAndScheduleRow() {
+    final campusConfig =
+        ref.watch(campusConfigProvider).asData?.value ?? const CampusMedicalConfig();
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1899,27 +1920,27 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
               borderRadius: BorderRadius.circular(16),
               border: Border.all(color: Colors.grey.shade200),
             ),
-            child: const Column(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                const Text(
                   'VISITING HOURS',
                   style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.textMuted),
                 ),
-                SizedBox(height: 8),
+                const SizedBox(height: 8),
                 Text(
-                  '• Morning Shift:\n  08:00 AM - 02:00 PM',
-                  style: TextStyle(fontSize: 11, height: 1.3),
+                  '• Morning Shift:\n  ${campusConfig.morningHours}',
+                  style: const TextStyle(fontSize: 11, height: 1.3),
                 ),
-                SizedBox(height: 6),
+                const SizedBox(height: 6),
                 Text(
-                  '• Evening Shift:\n  05:00 PM - 08:00 PM',
-                  style: TextStyle(fontSize: 11, height: 1.3),
+                  '• Evening Shift:\n  ${campusConfig.eveningHours}',
+                  style: const TextStyle(fontSize: 11, height: 1.3),
                 ),
-                SizedBox(height: 6),
+                const SizedBox(height: 6),
                 Text(
-                  '• Emergency Coverage:\n  24/7 on Campus Call',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.emergencyRed),
+                  '• Emergency Coverage:\n  ${campusConfig.emergencyCoverage}',
+                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.emergencyRed),
                 ),
               ],
             ),
@@ -2069,6 +2090,27 @@ class _DoctorDashboardScreenState extends ConsumerState<DoctorDashboardScreen> {
                             ),
                           ),
                         ],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: BaustColors.primaryNavy,
+                          side: const BorderSide(color: BaustColors.primaryNavy),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        ),
+                        icon: const Icon(Icons.picture_as_pdf_outlined, size: 14),
+                        label: const Text('Certificate PDF', style: TextStyle(fontSize: 11)),
+                        onPressed: () {
+                          final record = SickLeaveRecord.fromMap(
+                            (leave['leaveId'] ?? 'leave').toString(),
+                            Map<String, dynamic>.from(leave),
+                          );
+                          SickLeavePdfService.printOrShare(record);
+                        },
                       ),
                     ),
                   ],

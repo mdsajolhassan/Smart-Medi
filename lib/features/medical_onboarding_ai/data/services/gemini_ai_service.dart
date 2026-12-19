@@ -633,6 +633,9 @@ class GeminiAiService {
     this.idTokenProvider,
   });
 
+  static const String defaultVercelProxyUrl =
+      'https://smart-medi-xi.vercel.app/api/gemini';
+
   static const String configuredProxyUrl = String.fromEnvironment(
     'GEMINI_PROXY_URL',
     defaultValue: '',
@@ -644,7 +647,15 @@ class GeminiAiService {
       return Uri.tryParse(configuredProxyUrl.trim());
     }
     if (kIsWeb && Uri.base.scheme.startsWith('http')) {
+      final host = Uri.base.host.toLowerCase();
+      // Firebase Hosting serves static SPA bundles; cross-origin AI inference hits our CORS-enabled Vercel API.
+      if (host.endsWith('.web.app') || host.endsWith('.firebaseapp.com')) {
+        return Uri.parse(defaultVercelProxyUrl);
+      }
       return Uri.base.resolve('/api/gemini');
+    }
+    if (!kIsWeb && !kDebugMode && GeminiAiService.geminiApiKeys.isEmpty) {
+      return Uri.parse(defaultVercelProxyUrl);
     }
     return null;
   }

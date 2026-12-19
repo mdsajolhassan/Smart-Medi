@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/config/auth_config.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/services/campus_config_service.dart';
+import '../../../../core/utils/date_format_utils.dart';
 import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../../core/widgets/smart_medi_drawer.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
@@ -138,14 +141,130 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
 
     _listenToEmergencyAlerts();
     _listenToFaculty();
+    _listenToUsers();
+    _listenToOperationalMetrics();
   }
 
   @override
   void dispose() {
     _sosSubscription?.cancel();
     _facultySubscription?.cancel();
+    _usersSubscription?.cancel();
+    _inventoryMetricsSub?.cancel();
+    _sickLeaveMetricsSub?.cancel();
     _accountSearchController.dispose();
     super.dispose();
+  }
+
+  StreamSubscription? _usersSubscription;
+  StreamSubscription? _inventoryMetricsSub;
+  StreamSubscription? _sickLeaveMetricsSub;
+  int _liveLowStockCount = 0;
+  int _liveInventoryCount = 0;
+  int _liveSickLeaveCount = 0;
+
+  void _listenToOperationalMetrics() {
+    if (Firebase.apps.isEmpty) return;
+    try {
+      _inventoryMetricsSub = FirebaseFirestore.instance
+          .collection(FirestoreCollections.inventory)
+          .limit(100)
+          .snapshots()
+          .listen((snap) {
+        if (!mounted) return;
+        final low = snap.docs.where((d) {
+          final stock = (d.data()['stockUnits'] as num?)?.toInt() ?? 0;
+          final threshold = (d.data()['threshold'] as num?)?.toInt() ?? 10;
+          return stock < threshold;
+        }).length;
+        setState(() {
+          _liveInventoryCount = snap.docs.length;
+          _liveLowStockCount = low;
+        });
+      }, onError: (_) {});
+
+      _sickLeaveMetricsSub = FirebaseFirestore.instance
+          .collection('sick_leaves')
+          .limit(100)
+          .snapshots()
+          .listen((snap) {
+        if (!mounted) return;
+        setState(() => _liveSickLeaveCount = snap.docs.length);
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  void _listenToUsers() {
+    if (Firebase.apps.isEmpty) return;
+    try {
+      _usersSubscription = FirebaseFirestore.instance
+          .collection(FirestoreCollections.users)
+          .limit(100)
+          .snapshots()
+          .listen((snapshot) {
+        if (!mounted) return;
+        final List<Map<String, dynamic>> remoteUsers = [];
+        for (final doc in snapshot.docs) {
+          final data = doc.data();
+          final role = (data['role'] ?? 'student').toString().toLowerCase();
+          final email = data['email']?.toString();
+          final isDoctor = role == 'doctor' || role == 'medical_officer';
+          final isPharmacist = role == 'pharmacist' || role == 'nurse' || role == 'medical_assistant';
+          final isAdminRole = role == 'superadmin' || role == 'admin' || AuthConfig.isSuperAdminEmail(email ?? '');
+          final verifiedStatus = (data['verificationStatus'] ?? 'verified').toString();
+
+          remoteUsers.add({
+            'uid': doc.id,
+            'isLive': true,
+            'name': (data['displayName'] ?? 'BAUST User').toString(),
+            'email': email,
+            'phone': data['phone']?.toString(),
+            'studentRoll': (data['studentRoll'] ?? data['studentId'])?.toString(),
+            'role': role,
+            'roleDisplay': (data['designation'] ?? role.toUpperCase()).toString(),
+            'department': (data['department'] ?? 'BAUST Campus').toString(),
+            'designation': data['designation']?.toString(),
+            'hall': data['residentialHall']?.toString(),
+            'room': data['roomNumber']?.toString(),
+            'blood': data['bloodGroup']?.toString(),
+            'bloodGroupVerified': data['bloodGroupVerified'] == true,
+            'approved': data['approved'] == true,
+            'status': isAdminRole
+                ? 'Verified SuperAdmin'
+                : (verifiedStatus == 'rejected'
+                    ? 'Rejected'
+                    : (verifiedStatus == 'pending'
+                        ? 'Pending Approval'
+                        : 'Verified & Active')),
+            'isSuperAdmin': isAdminRole,
+            'badgeColor': isAdminRole
+                ? const Color(0xFFF59E0B)
+                : (isDoctor
+                    ? BaustColors.emergencyRed
+                    : (isPharmacist
+                        ? const Color(0xFF0284C7)
+                        : BaustColors.primaryArmyGreen)),
+          });
+        }
+
+        setState(() {
+          for (final u in remoteUsers) {
+            final idx = _systemAccounts.indexWhere(
+              (existing) =>
+                  (existing['uid'] != null && existing['uid'] == u['uid']) ||
+                  (u['email'] != null && existing['email'] == u['email']),
+            );
+            if (idx != -1) {
+              _systemAccounts[idx] = u;
+            } else {
+              _systemAccounts.insert(0, u);
+            }
+          }
+        });
+      }, onError: (e) {
+        debugPrint('[SuperAdmin] Users stream notice: $e');
+      });
+    } catch (_) {}
   }
 
   void _listenToEmergencyAlerts() {
@@ -843,6 +962,39 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
               ],
             ),
 
+            if (Firebase.apps.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  _buildStatCard(
+                    title: 'Pharmacy SKUs',
+                    count: '$_liveInventoryCount',
+                    icon: Icons.medication_outlined,
+                    color: BaustColors.primaryArmyGreen,
+                  ),
+                  const SizedBox(width: 8),
+                  _buildStatCard(
+                    title: 'Low Stock Alerts',
+                    count: '$_liveLowStockCount',
+                    icon: Icons.warning_amber_rounded,
+                    color: _liveLowStockCount > 0 ? BaustColors.emergencyRed : Colors.grey,
+                  ),
+                  const SizedBox(width: 8),
+                  _buildStatCard(
+                    title: 'Sick Leaves',
+                    count: '$_liveSickLeaveCount',
+                    icon: Icons.assignment_turned_in_outlined,
+                    color: BaustColors.primaryNavy,
+                  ),
+                ],
+              ),
+            ],
+
+            const SizedBox(height: 16),
+
+            // Official BAUST Medical Center Campus Configuration Card
+            _buildCampusMedicalConfigCard(),
+
             const SizedBox(height: 16),
 
             // Elevated Operational Portals Launcher
@@ -856,84 +1008,81 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Row(
+                  Row(
                     children: [
-                      Icon(Icons.dashboard_customize, size: 18, color: BaustColors.primaryNavy),
-                      SizedBox(width: 8),
-                      Text(
-                        'Elevated Operations & Direct Portals',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.bold,
-                          color: BaustColors.textDark,
+                      const Icon(Icons.dashboard_customize, size: 18, color: BaustColors.primaryNavy),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Elevated Operations & Direct Portals',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                            color: BaustColors.textDark,
+                          ),
                         ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 12),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-                            side: BorderSide(color: BaustColors.emergencyRed.withValues(alpha: 0.5)),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                          ),
-                          icon: const Icon(Icons.local_hospital, color: BaustColors.emergencyRed, size: 18),
-                          label: const Text(
-                            'Doctor / SOS',
-                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.emergencyRed),
-                          ),
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => const DoctorDashboardScreen()),
-                            );
-                          },
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
+                          side: BorderSide(color: BaustColors.emergencyRed.withValues(alpha: 0.5)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
+                        icon: const Icon(Icons.local_hospital, color: BaustColors.emergencyRed, size: 18),
+                        label: const Text(
+                          'Doctor / SOS',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.emergencyRed),
+                        ),
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const DoctorDashboardScreen()),
+                          );
+                        },
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-                            side: BorderSide(color: BaustColors.primaryArmyGreen.withValues(alpha: 0.5)),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                          ),
-                          icon: const Icon(Icons.medication, color: BaustColors.primaryArmyGreen, size: 18),
-                          label: const Text(
-                            'Pharmacy',
-                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.primaryArmyGreen),
-                          ),
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => const PharmacistInventoryScreen()),
-                            );
-                          },
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
+                          side: BorderSide(color: BaustColors.primaryArmyGreen.withValues(alpha: 0.5)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
+                        icon: const Icon(Icons.medication, color: BaustColors.primaryArmyGreen, size: 18),
+                        label: const Text(
+                          'Pharmacy',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.primaryArmyGreen),
+                        ),
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const PharmacistInventoryScreen()),
+                          );
+                        },
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-                            side: BorderSide(color: BaustColors.primaryNavy.withValues(alpha: 0.5)),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                          ),
-                          icon: const Icon(Icons.assignment_ind, color: BaustColors.primaryNavy, size: 18),
-                          label: const Text(
-                            'Check-in Log',
-                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.primaryNavy),
-                          ),
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => const PatientCheckInLogScreen()),
-                            );
-                          },
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
+                          side: BorderSide(color: BaustColors.primaryNavy.withValues(alpha: 0.5)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
+                        icon: const Icon(Icons.assignment_ind, color: BaustColors.primaryNavy, size: 18),
+                        label: const Text(
+                          'Check-in Log',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.primaryNavy),
+                        ),
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const PatientCheckInLogScreen()),
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -998,42 +1147,48 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Row(
-                  children: [
-                    const Icon(Icons.emergency, color: BaustColors.emergencyRed, size: 20),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        _showDevTools
-                            ? 'LIVE EMERGENCY SOS TESTING MONITOR'
-                            : 'LIVE EMERGENCY SOS MONITOR',
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 0.8,
-                          color: BaustColors.emergencyRed,
-                        ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.emergency, color: BaustColors.emergencyRed, size: 20),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      _showDevTools
+                          ? 'LIVE EMERGENCY SOS TESTING MONITOR'
+                          : 'LIVE EMERGENCY SOS MONITOR',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 0.8,
+                        color: BaustColors.emergencyRed,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
               if (_showDevTools)
                 ElevatedButton.icon(
                   style: ElevatedButton.styleFrom(
                     backgroundColor: BaustColors.emergencyRed,
                     foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                     elevation: 0,
                   ),
                   icon: const Icon(Icons.add_alert, size: 14),
-                  label: const Text('Simulate SOS (Test Tool)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                  label: const Text(
+                    'Simulate SOS (Test Tool)',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                  ),
                   onPressed: _simulateStudentSos,
                 ),
             ],
@@ -1112,25 +1267,24 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                       style: TextStyle(fontSize: 12, color: Colors.red.shade900),
                     ),
                     const SizedBox(height: 10),
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: isDispatched ? BaustColors.successGreen : BaustColors.emergencyRed,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                            ),
-                            icon: Icon(isDispatched ? Icons.check : Icons.airport_shuttle, size: 16),
-                            label: Text(
-                              isDispatched ? 'AMBULANCE DISPATCHED' : 'DISPATCH AMBULANCE',
-                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
-                            ),
-                            onPressed: isDispatched ? null : () => _dispatchAmbulance(idx),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: isDispatched ? BaustColors.successGreen : BaustColors.emergencyRed,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                           ),
+                          icon: Icon(isDispatched ? Icons.check : Icons.airport_shuttle, size: 16),
+                          label: Text(
+                            isDispatched ? 'AMBULANCE DISPATCHED' : 'DISPATCH AMBULANCE',
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                          ),
+                          onPressed: isDispatched ? null : () => _dispatchAmbulance(idx),
                         ),
-                        const SizedBox(width: 8),
                         OutlinedButton.icon(
                           style: OutlinedButton.styleFrom(
                             foregroundColor: BaustColors.primaryNavy,
@@ -1351,17 +1505,17 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Row(
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
-                                    Expanded(
-                                      child: Text(
-                                        acc['name'] ?? '',
-                                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
+                                    Text(
+                                      acc['name'] ?? '',
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                     ),
-                                    const SizedBox(width: 6),
                                     Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                                       decoration: BoxDecoration(
@@ -1377,22 +1531,22 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                                         ),
                                       ),
                                     ),
-                                    const SizedBox(width: 4),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: Colors.amber.shade100,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: const Text(
-                                        'Test Tool',
-                                        style: TextStyle(
-                                          fontSize: 9,
-                                          fontWeight: FontWeight.bold,
-                                          color: Color(0xFFB45309),
+                                    if (_showDevTools && acc['isLive'] != true)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: Colors.amber.shade100,
+                                          borderRadius: BorderRadius.circular(4),
+                                        ),
+                                        child: const Text(
+                                          'Test Tool',
+                                          style: TextStyle(
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.bold,
+                                            color: Color(0xFFB45309),
+                                          ),
                                         ),
                                       ),
-                                    ),
                                   ],
                                 ),
                                 if (hasEmail) ...[
@@ -1466,16 +1620,23 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                         ],
                       ),
                       const Divider(height: 18),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
                               const Icon(Icons.check_circle_outline, size: 14, color: BaustColors.successGreen),
                               const SizedBox(width: 4),
-                              Text(
-                                acc['status'] ?? 'Verified',
-                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: BaustColors.successGreen),
+                              Flexible(
+                                child: Text(
+                                  acc['status'] ?? 'Verified',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: BaustColors.successGreen),
+                                ),
                               ),
                             ],
                           ),
@@ -1499,12 +1660,19 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                                 MaterialPageRoute(builder: (_) => const PharmacistInventoryScreen()),
                               ),
                             )
-                          else if (isStudent)
+                          else if (isStudent && _showDevTools && acc['isLive'] != true)
                             TextButton.icon(
                               style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                               icon: const Icon(Icons.notification_add, size: 14, color: BaustColors.emergencyRed),
                               label: const Text('Test SOS (Test Tool)', style: TextStyle(fontSize: 11, color: BaustColors.emergencyRed)),
                               onPressed: _simulateStudentSos,
+                            )
+                          else if (acc['isLive'] == true && !isSuperAdmin && acc['uid'] != null)
+                            TextButton.icon(
+                              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                              icon: const Icon(Icons.manage_accounts_outlined, size: 14, color: BaustColors.primaryNavy),
+                              label: const Text('Manage Role', style: TextStyle(fontSize: 11, color: BaustColors.primaryNavy)),
+                              onPressed: () => _openManageAccountRoleDialog(acc),
                             ),
                         ],
                       ),
@@ -1525,13 +1693,16 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(
-              'FACULTY & PERSONNEL DIRECTORY (${_filteredFaculty().length})',
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-                letterSpacing: 1,
-                color: BaustColors.textMuted,
+            Expanded(
+              child: Text(
+                'FACULTY & PERSONNEL DIRECTORY (${_filteredFaculty().length})',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: 1,
+                  color: BaustColors.textMuted,
+                ),
               ),
             ),
             TextButton.icon(
@@ -1663,24 +1834,27 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                                   ],
                                 ),
                               ],
+                              if (faculty['accessLevel'] != null && faculty['accessLevel']!.isNotEmpty) ...[
+                                const SizedBox(height: 4),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: isMedical
+                                        ? Colors.red.shade50
+                                        : BaustColors.primaryNavy.withValues(alpha: 0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    faculty['accessLevel'] ?? '',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                      color: isMedical ? BaustColors.emergencyRed : BaustColors.primaryNavy,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ],
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: isMedical
-                                ? Colors.red.shade50
-                                : BaustColors.primaryNavy.withValues(alpha: 0.1),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            faculty['accessLevel'] ?? '',
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.bold,
-                              color: isMedical ? BaustColors.emergencyRed : BaustColors.primaryNavy,
-                            ),
                           ),
                         ),
                       ],
@@ -1787,13 +1961,16 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
             children: [
               Icon(Icons.pending_actions, color: Colors.amber.shade800, size: 20),
               const SizedBox(width: 8),
-              Text(
-                'PENDING ACCOUNTS (STAFF APPROVAL)',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 0.8,
-                  color: Colors.amber.shade900,
+              Expanded(
+                child: Text(
+                  'PENDING ACCOUNTS (STAFF APPROVAL)',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.8,
+                    color: Colors.amber.shade900,
+                  ),
                 ),
               ),
             ],
@@ -1887,11 +2064,10 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                   final name = data['displayName'] ?? 'Pending User';
                   final email = data['email'] ?? 'Not found - confirm with patient';
                   final createdAt = data['createdAt'];
-                  String createdStr = 'Not found - confirm with patient';
-                  if (createdAt is Timestamp) {
-                    final d = createdAt.toDate();
-                    createdStr = '${d.day}/${d.month}/${d.year} ${d.hour}:${d.minute.toString().padLeft(2, '0')}';
-                  }
+                  final createdStr = DateFormatUtils.formatFirestoreTimestamp(
+                    createdAt,
+                    fallback: 'Not found - confirm with patient',
+                  );
 
                   return Container(
                     padding: const EdgeInsets.all(12),
@@ -2110,16 +2286,19 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
-            children: const [
-              Icon(Icons.history_edu_outlined, color: BaustColors.primaryNavy, size: 20),
-              SizedBox(width: 8),
-              Text(
-                'MEDICAL RECORD ACCESS LOGS (AUDIT TRAIL)',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 0.8,
-                  color: BaustColors.primaryNavy,
+            children: [
+              const Icon(Icons.history_edu_outlined, color: BaustColors.primaryNavy, size: 20),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'MEDICAL RECORD ACCESS LOGS (AUDIT TRAIL)',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.8,
+                    color: BaustColors.primaryNavy,
+                  ),
                 ),
               ),
             ],
@@ -2212,11 +2391,14 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                   final studentId = data['studentId'] ?? 'Student (${data['studentUid'] ?? "Unknown"})';
                   final action = data['action'] ?? 'view_history';
                   final createdAt = data['createdAt'];
-                  String timeStr = 'Not found - confirm with patient';
-                  if (createdAt is Timestamp) {
-                    final d = createdAt.toDate();
-                    timeStr = '${d.day}/${d.month}/${d.year} ${d.hour}:${d.minute.toString().padLeft(2, '0')}';
-                  }
+                  final timeStr = DateFormatUtils.formatFirestoreTimestamp(
+                    createdAt,
+                    fallback: 'Not found - confirm with patient',
+                  );
+
+                  final actionLabel = action == 'create_prescription'
+                      ? 'issued prescription for'
+                      : (action == 'verify_record' ? 'verified blood group for' : 'viewed patient');
 
                   return Row(
                     children: [
@@ -2234,7 +2416,7 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              '$doctorName viewed patient $studentId',
+                              '$doctorName $actionLabel $studentId',
                               style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
                             ),
                             Text(
@@ -2255,6 +2437,324 @@ class _SuperAdminDashboardState extends ConsumerState<SuperAdminDashboard> {
     ],
   ),
 );
+  }
+
+  Widget _buildCampusMedicalConfigCard() {
+    final campusConfig =
+        ref.watch(campusConfigProvider).asData?.value ?? const CampusMedicalConfig();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: BaustColors.primaryArmyGreen.withValues(alpha: 0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.phone_in_talk, size: 19, color: BaustColors.primaryArmyGreen),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'MEDICAL CENTER OFFICIAL CONTACTS & HOURS',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.8,
+                    color: BaustColors.primaryArmyGreen,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  foregroundColor: BaustColors.primaryNavy,
+                ),
+                icon: const Icon(Icons.edit_outlined, size: 15),
+                label: const Text('Configure', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                onPressed: () => _openCampusConfigModal(campusConfig),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 12,
+            runSpacing: 6,
+            children: [
+              Text(
+                'Hotline: ${campusConfig.hotlineDisplay}',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+              Text(
+                'Ambulance: ${campusConfig.ambulanceDisplay}',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'OPD Hours: ${campusConfig.morningHours} • ${campusConfig.eveningHours} (${campusConfig.emergencyCoverage})',
+            style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openCampusConfigModal(CampusMedicalConfig current) async {
+    final currentEmail = ref.read(authControllerProvider).userProfile?.email;
+    if (DemoConfig.kEnableDemoLogin && DemoConfig.isDemoEmail(currentEmail)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: BaustColors.primaryArmyGreen,
+            content: Text('Demo Mode: Campus medical hotline configuration preview only. Real settings protected.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    final hotlineCtrl = TextEditingController(text: current.medicalHotline);
+    final ambulanceCtrl = TextEditingController(text: current.ambulancePhone);
+    final morningCtrl = TextEditingController(text: current.morningHours);
+    final eveningCtrl = TextEditingController(text: current.eveningHours);
+    final coverageCtrl = TextEditingController(text: current.emergencyCoverage);
+    final formKey = GlobalKey<FormState>();
+    final messenger = ScaffoldMessenger.of(context);
+    bool isSaving = false;
+
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => ModalControllerScope(
+        controllers: [hotlineCtrl, ambulanceCtrl, morningCtrl, eveningCtrl, coverageCtrl],
+        builder: (scopeCtx) => StatefulBuilder(
+          builder: (modalCtx, setModalState) => Padding(
+            padding: EdgeInsets.only(
+              left: 20,
+              right: 20,
+              top: 20,
+              bottom: MediaQuery.of(modalCtx).viewInsets.bottom + 24,
+            ),
+            child: SingleChildScrollView(
+              child: Form(
+                key: formKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            'BAUST Medical Center Configuration',
+                            style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: BaustColors.primaryNavy),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () => Navigator.pop(modalCtx),
+                        ),
+                      ],
+                    ),
+                    const Text(
+                      'Official contact numbers and duty hours displayed live across SOS and Doctor portals.',
+                      style: TextStyle(fontSize: 12, color: BaustColors.textMuted),
+                    ),
+                    const SizedBox(height: 14),
+                    TextFormField(
+                      controller: hotlineCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '24/7 Medical Hotline Number',
+                        hintText: 'e.g. 01769-XXXXXX (Leave empty if pending)',
+                        prefixIcon: Icon(Icons.local_hospital_outlined, color: BaustColors.emergencyRed),
+                      ),
+                      validator: (v) => (v != null && v.trim().isNotEmpty && !AuthConfig.isValidPhone(v.trim()))
+                          ? 'Enter valid BD phone number'
+                          : null,
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: ambulanceCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Campus Ambulance Phone',
+                        hintText: 'e.g. 01769-XXXXXX',
+                        prefixIcon: Icon(Icons.airport_shuttle, color: BaustColors.emergencyRed),
+                      ),
+                      validator: (v) => (v != null && v.trim().isNotEmpty && !AuthConfig.isValidPhone(v.trim()))
+                          ? 'Enter valid BD phone number'
+                          : null,
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: morningCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Morning OPD Shift Hours',
+                        prefixIcon: Icon(Icons.wb_sunny_outlined, color: BaustColors.primaryNavy),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: eveningCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Evening OPD Shift Hours',
+                        prefixIcon: Icon(Icons.nights_stay_outlined, color: BaustColors.primaryNavy),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: coverageCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Emergency Duty Coverage Label',
+                        prefixIcon: Icon(Icons.access_time, color: BaustColors.primaryArmyGreen),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: BaustColors.primaryArmyGreen,
+                        foregroundColor: Colors.white,
+                        minimumSize: const Size(double.infinity, 48),
+                      ),
+                      icon: isSaving
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                            )
+                          : const Icon(Icons.save_outlined),
+                      label: Text(isSaving ? 'SAVING...' : 'SAVE CAMPUS CONFIGURATION'),
+                      onPressed: isSaving
+                          ? null
+                          : () async {
+                              if (!(formKey.currentState?.validate() ?? false)) return;
+                              setModalState(() => isSaving = true);
+                              try {
+                                final profile = ref.read(authControllerProvider).userProfile;
+                                final uid = (Firebase.apps.isNotEmpty ? FirebaseAuth.instance.currentUser?.uid : null) ??
+                                    profile?.uid ??
+                                    'superadmin';
+                                await CampusConfigService.saveMedicalCenterConfig(
+                                  medicalHotline: hotlineCtrl.text,
+                                  ambulancePhone: ambulanceCtrl.text,
+                                  morningHours: morningCtrl.text,
+                                  eveningHours: eveningCtrl.text,
+                                  emergencyCoverage: coverageCtrl.text,
+                                  updatedByUid: uid,
+                                  updatedByName: profile?.displayName ?? 'Super Administrator',
+                                );
+                                if (modalCtx.mounted) Navigator.pop(modalCtx);
+                                messenger.showSnackBar(
+                                  const SnackBar(
+                                    backgroundColor: BaustColors.successGreen,
+                                    content: Text('Official BAUST Medical Center settings updated live.'),
+                                  ),
+                                );
+                              } catch (e) {
+                                if (modalCtx.mounted) setModalState(() => isSaving = false);
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    backgroundColor: BaustColors.emergencyRed,
+                                    content: Text('Failed to update configuration: $e'),
+                                  ),
+                                );
+                              }
+                            },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openManageAccountRoleDialog(Map<String, dynamic> acc) async {
+    final currentEmail = ref.read(authControllerProvider).userProfile?.email;
+    if (DemoConfig.kEnableDemoLogin && DemoConfig.isDemoEmail(currentEmail)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: BaustColors.primaryArmyGreen,
+            content: Text('Demo Mode: Role reassignment simulated. Real user accounts protected.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    final uid = acc['uid']?.toString() ?? '';
+    if (uid.isEmpty) return;
+
+    final allowedRoles = ['student', 'doctor', 'pharmacist', 'nurse', 'staff'];
+    String selectedRole = allowedRoles.contains(acc['role']?.toString().toLowerCase())
+        ? acc['role'].toString().toLowerCase()
+        : 'student';
+    bool isApproved = acc['approved'] == true;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) => AlertDialog(
+          title: const Text('Manage User Role & Access', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(acc['name']?.toString() ?? 'Account', style: const TextStyle(fontWeight: FontWeight.bold)),
+              if (acc['email'] != null)
+                Text(acc['email'].toString(), style: const TextStyle(fontSize: 12, color: BaustColors.textMuted)),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<String>(
+                initialValue: selectedRole,
+                decoration: const InputDecoration(labelText: 'Assigned RBAC Role'),
+                items: allowedRoles
+                    .map((r) => DropdownMenuItem(value: r, child: Text(r.toUpperCase())))
+                    .toList(),
+                onChanged: (val) {
+                  if (val != null) setDialogState(() => selectedRole = val);
+                },
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Staff Role Approved', style: TextStyle(fontSize: 13)),
+                subtitle: const Text('Required for Doctor, Pharmacist, Nurse & Faculty portals', style: TextStyle(fontSize: 11)),
+                value: isApproved,
+                onChanged: (val) => setDialogState(() => isApproved = val),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: BaustColors.primaryArmyGreen,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                Navigator.pop(ctx);
+                await _updateAccountRole(uid, selectedRole, isApproved);
+              },
+              child: const Text('Apply Role'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

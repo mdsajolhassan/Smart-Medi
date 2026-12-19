@@ -313,9 +313,9 @@ void main() {
 
       expect(find.text('Clinical Dossier Export'), findsOneWidget);
       expect(find.textContaining('Patient: MD. Sajol Hassan'), findsOneWidget);
-      expect(find.text('Share Summary'), findsOneWidget);
+      expect(find.text('Export Dossier PDF'), findsOneWidget);
 
-      await tester.tap(find.text('Share Summary'));
+      await tester.tap(find.text('Export Dossier PDF'));
       await tester.pumpAndSettle();
     });
 

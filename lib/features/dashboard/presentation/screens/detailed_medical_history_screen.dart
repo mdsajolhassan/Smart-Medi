@@ -1,12 +1,16 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/utils/date_format_utils.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../emergency_sos/presentation/screens/sos_screen.dart';
 import '../../../medical_operations/data/models/prescription_model.dart';
 import '../../../medical_operations/data/services/prescription_pdf_service.dart';
 import '../../../medical_operations/presentation/screens/new_prescription_screen.dart';
+import '../../data/services/medical_dossier_pdf_service.dart';
 import '../widgets/doctor_allergies_banner.dart';
 
 /// Clinical Timeline Entry Model representing individual chronological milestones
@@ -57,9 +61,16 @@ class DetailedMedicalHistoryScreen extends ConsumerStatefulWidget {
 }
 
 class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHistoryScreen> {
+  static const List<String> _validBloodGroups = [
+    'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-',
+  ];
+
   String _selectedCategory = 'All';
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
+  bool _isVerifyingBloodGroup = false;
+  String? _verifiedBloodGroupOverride;
+  bool? _bloodGroupVerifiedOverride;
 
   @override
   void dispose() {
@@ -272,10 +283,20 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
     return entries;
   }
 
-  void _showExportDossierDialog(UserProfile? user, List<ClinicalTimelineEntry> entries) {
-    final String blood = (user?.bloodGroup != null && user!.bloodGroup!.trim().isNotEmpty)
-        ? user.bloodGroup!.trim()
-        : 'Not found - confirm with patient';
+  void _showExportDossierDialog(
+    UserProfile? user,
+    List<ClinicalTimelineEntry> entries,
+    Map<String, dynamic>? data,
+    List<PrescriptionModel> digitalPrescriptions,
+  ) {
+    final String effectiveBlood = _verifiedBloodGroupOverride ??
+        ((user?.bloodGroup != null && user!.bloodGroup!.trim().isNotEmpty)
+            ? user.bloodGroup!.trim()
+            : 'Not found - confirm with patient');
+    final bool isBloodVerified = _bloodGroupVerifiedOverride ??
+        (user?.bloodGroupVerified == true ||
+            widget.patientProfile?['bloodGroupVerified'] == true ||
+            data?['bloodGroupVerified'] == true);
 
     final String name = (user?.displayName != null && user!.displayName.trim().isNotEmpty)
         ? user.displayName.trim()
@@ -284,6 +305,10 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
     final String roll = (user?.studentRoll != null && user!.studentRoll!.trim().isNotEmpty)
         ? user.studentRoll!.trim()
         : 'Not found - confirm with patient';
+
+    final String dept = (user?.department != null && user!.department!.trim().isNotEmpty)
+        ? user.department!.trim()
+        : 'BAUST Student';
 
     final String location;
     if (user != null) {
@@ -319,6 +344,22 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
       location = 'Not found - confirm with patient';
     }
 
+    final allergies = List<String>.from(data?['knownAllergies'] ?? const []);
+    final chronic = List<String>.from(data?['historicalProblems'] ?? const []);
+    final meds = List<String>.from(data?['activeIssues'] ?? const []);
+    final rawProcedures = data?['procedures'] is List ? (data!['procedures'] as List) : const [];
+    final surgeries = rawProcedures
+        .whereType<Map>()
+        .map((p) => {
+              'name': (p['name'] ?? '').toString(),
+              if (p['date'] != null) 'date': p['date'].toString(),
+            })
+        .where((m) => m['name']!.trim().isNotEmpty)
+        .toList();
+    final provenanceLabel = isBloodVerified
+        ? 'Verified by Medical Officer'
+        : (_isSelfReportedRecord(data) ? 'Self-reported, unverified' : 'AI-extracted, unverified');
+
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -326,7 +367,9 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
           children: const [
             Icon(Icons.print_outlined, color: BaustColors.primaryNavy),
             SizedBox(width: 8),
-            Text('Clinical Dossier Export', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            Expanded(
+              child: Text('Clinical Dossier Export', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            ),
           ],
         ),
         content: SingleChildScrollView(
@@ -341,7 +384,7 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
               const Divider(height: 16),
               Text('Patient: $name'),
               Text('Student Roll: $roll'),
-              Text('Blood Group: $blood'),
+              Text('Blood Group: $effectiveBlood (${isBloodVerified ? "Verified" : "Unverified"})'),
               Text('Location: $location'),
               const SizedBox(height: 12),
               Text(
@@ -350,7 +393,7 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
               ),
               const SizedBox(height: 8),
               const Text(
-                'This comprehensive health record is cryptographically indexed with Firebase Security Rules and ready for university hospital consultations.',
+                'Generates an official printable A4 Medical Dossier PDF with Bangla font support for hospital referrals and consultations.',
                 style: TextStyle(fontSize: 11, color: BaustColors.textMuted),
               ),
             ],
@@ -363,21 +406,227 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
           ),
           ElevatedButton.icon(
             style: ElevatedButton.styleFrom(backgroundColor: BaustColors.primaryNavy, foregroundColor: Colors.white),
-            icon: const Icon(Icons.share, size: 16),
-            label: const Text('Share Summary'),
-            onPressed: () {
+            icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
+            label: const Text('Export Dossier PDF'),
+            onPressed: () async {
               Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  backgroundColor: BaustColors.successGreen,
-                  content: Text('Medical Dossier prepared for clinical consultation export.'),
-                ),
+              await MedicalDossierPdfService.printOrShare(
+                patientName: name,
+                studentRoll: roll,
+                department: dept,
+                locationSummary: location,
+                bloodGroup: effectiveBlood,
+                isBloodGroupVerified: isBloodVerified,
+                provenanceLabel: provenanceLabel,
+                knownAllergies: allergies,
+                chronicConditions: chronic,
+                activeMedications: meds,
+                surgeries: surgeries,
+                prescriptions: digitalPrescriptions,
+                clinicalSummary: data?['clinicalSummary']?.toString(),
               );
             },
           ),
         ],
       ),
     );
+  }
+
+  Future<void> _showVerifyBloodGroupDialog(UserProfile? patient, Map<String, dynamic>? data) async {
+    final targetUid = widget.studentUid ?? patient?.uid ?? '';
+    if (targetUid.isEmpty || targetUid == 'patient') return;
+
+    final currentBg = (_verifiedBloodGroupOverride ??
+            data?['bloodGroup'] ??
+            patient?.bloodGroup ??
+            '')
+        .toString()
+        .trim()
+        .toUpperCase();
+    String selectedBloodGroup = _validBloodGroups.contains(currentBg)
+        ? currentBg
+        : _validBloodGroups.first;
+
+    final messenger = ScaffoldMessenger.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.verified_user, color: BaustColors.primaryArmyGreen),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Clinical Blood Group Verification',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Confirm blood group for ${patient?.displayName ?? "Student"} (${patient?.studentRoll ?? targetUid}) after verifying lab report or campus medical screening.',
+                style: const TextStyle(fontSize: 12, color: BaustColors.textMuted),
+              ),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<String>(
+                initialValue: selectedBloodGroup,
+                decoration: const InputDecoration(
+                  labelText: 'Verified Blood Group *',
+                  prefixIcon: Icon(Icons.bloodtype_outlined, color: BaustColors.emergencyRed),
+                ),
+                items: _validBloodGroups
+                    .map((bg) => DropdownMenuItem(value: bg, child: Text(bg)))
+                    .toList(),
+                onChanged: (val) {
+                  if (val != null) setDialogState(() => selectedBloodGroup = val);
+                },
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.green.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.green.shade200),
+                ),
+                child: const Text(
+                  'This updates student clinical profile, medical history, and Blood Donor Directory badge to Verified, logged in the audit trail.',
+                  style: TextStyle(fontSize: 11, color: BaustColors.primaryArmyGreen),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: BaustColors.primaryArmyGreen,
+                foregroundColor: Colors.white,
+              ),
+              icon: const Icon(Icons.verified, size: 16),
+              label: const Text('Verify & Sign Off'),
+              onPressed: () => Navigator.pop(ctx, true),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    setState(() => _isVerifyingBloodGroup = true);
+    try {
+      final authUser = ref.read(authControllerProvider).userProfile;
+      final doctorUid = (Firebase.apps.isNotEmpty
+              ? FirebaseAuth.instance.currentUser?.uid
+              : null) ??
+          authUser?.uid ??
+          'doctor_uid';
+      final doctorName = authUser?.displayName ?? 'Medical Officer';
+      const verifiedSource = 'Verified by Medical Officer';
+
+      if (Firebase.apps.isNotEmpty) {
+        final db = FirebaseFirestore.instance;
+        final historyRef = db.collection('medical_histories').doc(targetUid);
+        final studentRef = db.collection('students').doc(targetUid);
+        final userRef = db.collection('users').doc(targetUid);
+        final donorRef = db.collection('blood_donors').doc(targetUid);
+
+        final results = await Future.wait([
+          historyRef.get(),
+          studentRef.get(),
+          donorRef.get(),
+        ]);
+        final historySnap = results[0];
+        final studentSnap = results[1];
+        final donorSnap = results[2];
+
+        final batch = db.batch();
+        final fullVerificationFields = <String, dynamic>{
+          'bloodGroup': selectedBloodGroup,
+          'bloodGroupVerified': true,
+          'bloodGroupSource': verifiedSource,
+          'verifiedByDoctorUid': doctorUid,
+          'verifiedByDoctorName': doctorName,
+          'verifiedAt': FieldValue.serverTimestamp(),
+          'updatedAt': FieldValue.serverTimestamp(),
+        };
+
+        if (historySnap.exists) {
+          batch.update(historyRef, fullVerificationFields);
+        } else {
+          batch.set(historyRef, {
+            'studentId': targetUid,
+            ...fullVerificationFields,
+          });
+        }
+
+        if (studentSnap.exists) {
+          batch.update(studentRef, fullVerificationFields);
+        }
+
+        if (donorSnap.exists) {
+          batch.update(donorRef, {
+            'bloodGroup': selectedBloodGroup,
+            'bloodGroupVerified': true,
+            'updatedAt': FieldValue.serverTimestamp(),
+          });
+        }
+
+        batch.set(db.collection('access_logs').doc(), {
+          'doctorUid': doctorUid,
+          'doctorName': doctorName,
+          'studentUid': targetUid,
+          'studentId': patient?.studentRoll ?? targetUid,
+          'action': 'verify_record',
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+
+        await batch.commit();
+
+        // Sync verified blood group fields onto users/{uid} without reading private user PII.
+        try {
+          await userRef.update({
+            'bloodGroup': selectedBloodGroup,
+            'bloodGroupVerified': true,
+            'bloodGroupSource': verifiedSource,
+            'updatedAt': FieldValue.serverTimestamp(),
+          });
+        } catch (_) {}
+      }
+
+      if (mounted) {
+        setState(() {
+          _verifiedBloodGroupOverride = selectedBloodGroup;
+          _bloodGroupVerifiedOverride = true;
+        });
+      }
+
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: BaustColors.successGreen,
+          content: Text('Blood group $selectedBloodGroup officially verified for ${patient?.displayName ?? "student"}.'),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: BaustColors.emergencyRed,
+          content: Text('Verification failed: $e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isVerifyingBloodGroup = false);
+    }
   }
 
   @override
@@ -580,7 +829,13 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
             IconButton(
               tooltip: 'Export / Print Summary',
               icon: const Icon(Icons.print_outlined),
-              onPressed: () => _showExportDossierDialog(user, allEntries),
+              onPressed: () => _showExportDossierDialog(user, allEntries, data, digitalPrescriptions),
+            )
+          else
+            IconButton(
+              tooltip: 'Export Dossier PDF',
+              icon: const Icon(Icons.picture_as_pdf_outlined),
+              onPressed: () => _showExportDossierDialog(user, allEntries, data, digitalPrescriptions),
             ),
           if (!widget.isDoctorView)
             IconButton(
@@ -804,9 +1059,17 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
   }
 
   Widget _buildPatientDossierBanner(UserProfile? user, Map<String, dynamic>? data) {
-    final String blood = (user?.bloodGroup != null && user!.bloodGroup!.trim().isNotEmpty)
-        ? user.bloodGroup!.trim()
-        : 'Not found - confirm with patient';
+    final String blood = _verifiedBloodGroupOverride ??
+        ((user?.bloodGroup != null && user!.bloodGroup!.trim().isNotEmpty)
+            ? user.bloodGroup!.trim()
+            : ((data?['bloodGroup'] != null && data!['bloodGroup'].toString().trim().isNotEmpty)
+                ? data['bloodGroup'].toString().trim()
+                : 'Not found - confirm with patient'));
+
+    final bool isVerified = _bloodGroupVerifiedOverride ??
+        (user?.bloodGroupVerified == true ||
+            widget.patientProfile?['bloodGroupVerified'] == true ||
+            data?['bloodGroupVerified'] == true);
 
     final String name = (user?.displayName != null && user!.displayName.trim().isNotEmpty)
         ? user.displayName.trim()
@@ -923,24 +1186,52 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
                             ),
                             if (widget.isDoctorView) ...[
                               const SizedBox(height: 4),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: (user?.bloodGroupVerified == true ||
-                                          widget.patientProfile?['bloodGroupVerified'] == true ||
-                                          data?['bloodGroupVerified'] == true)
-                                      ? BaustColors.successGreen
-                                      : Colors.amber.shade900,
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                                child: Text(
-                                  (user?.bloodGroupVerified == true ||
-                                          widget.patientProfile?['bloodGroupVerified'] == true ||
-                                          data?['bloodGroupVerified'] == true)
-                                      ? 'Verified'
-                                      : 'Unverified',
-                                  style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
-                                ),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: isVerified ? BaustColors.successGreen : Colors.amber.shade900,
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      isVerified ? 'Verified' : 'Unverified',
+                                      style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                                    ),
+                                  ),
+                                  InkWell(
+                                    onTap: _isVerifyingBloodGroup
+                                        ? null
+                                        : () => _showVerifyBloodGroupDialog(user, data),
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white.withValues(alpha: 0.16),
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(color: Colors.white38),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(Icons.verified_user, color: Colors.white, size: 11),
+                                          const SizedBox(width: 3),
+                                          Text(
+                                            isVerified ? 'Update Verified' : 'Verify Group',
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ],
                           ],
@@ -982,10 +1273,12 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
               Expanded(
                 child: Text(
                   widget.isDoctorView
-                      ? (_isSelfReportedRecord(data)
-                          ? 'Self-reported, unverified - confirm with patient'
-                          : 'AI-extracted, unverified - confirm with patient')
-                      : 'BAUST Institutional Medical Center Verified Health Record',
+                      ? (isVerified
+                          ? 'Clinically Verified by ${data?['verifiedByDoctorName'] ?? 'Medical Officer'}'
+                          : (_isSelfReportedRecord(data)
+                              ? 'Self-reported, unverified - confirm with patient'
+                              : 'AI-extracted, unverified - confirm with patient'))
+                      : 'BAUST Institutional Medical Center Health Record',
                   style: const TextStyle(color: Colors.white70, fontSize: 11),
                 ),
               ),
@@ -1343,9 +1636,9 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
   }
 
   Widget _buildPrescriptionCard(BuildContext context, UserProfile? user, PrescriptionModel rx) {
-    final dateStr = rx.createdAt != null
-        ? '${rx.createdAt!.day.toString().padLeft(2, '0')}/${rx.createdAt!.month.toString().padLeft(2, '0')}/${rx.createdAt!.year}'
-        : 'Recent';
+    final dateStr = DateFormatUtils.formatDate(rx.createdAt, fallback: 'Recent');
+    final isVerified = _bloodGroupVerifiedOverride ??
+        (user?.bloodGroupVerified == true || widget.patientProfile?['bloodGroupVerified'] == true);
 
     final enrichedRx = PrescriptionModel(
       id: rx.id,
@@ -1360,9 +1653,14 @@ class _DetailedMedicalHistoryScreenState extends ConsumerState<DetailedMedicalHi
       advice: rx.advice,
       followUpDate: rx.followUpDate,
       source: rx.source,
+      dispenseStatus: rx.dispenseStatus,
+      dispensedAt: rx.dispensedAt,
+      dispensedByUid: rx.dispensedByUid,
+      dispensedByName: rx.dispensedByName,
       createdAt: rx.createdAt,
       studentDepartment: user?.department ?? widget.patientProfile?['department']?.toString(),
-      studentBloodGroup: user?.bloodGroup ?? widget.patientProfile?['bloodGroup']?.toString(),
+      studentBloodGroup: _verifiedBloodGroupOverride ?? user?.bloodGroup ?? widget.patientProfile?['bloodGroup']?.toString(),
+      isBloodGroupVerified: isVerified,
     );
 
     return Container(

@@ -3,6 +3,27 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // =========================================================================
+    // ASSUMED DATA MODEL
+    // =========================================================================
+    // Collections:
+    //   1. users/{uid}: User account, role, verificationStatus, approved, bloodGroup, bloodGroupVerified, bloodGroupSource, updatedAt
+    //   2. medical_histories/{uid}: Clinical medical history; studentId, bloodGroup, bloodGroupVerified, bloodGroupSource, verifiedByDoctorUid, verifiedByDoctorName, verifiedAt, updatedAt
+    //   3. students/{uid}: Student campus profile; studentId, bloodGroup, bloodGroupVerified, bloodGroupSource, verifiedByDoctorUid, verifiedByDoctorName, verifiedAt, updatedAt
+    //   4. student_ids/{id}: Claimed university ID uniqueness guard (uid, createdAt)
+    //   5. blood_donors/{uid}: Blood donor directory entry; bloodGroup, bloodGroupVerified, updatedAt
+    //   6. emergency_alerts/{alertId}: Campus SOS alerts
+    //   7. emergency_contacts/{uid}: Personal emergency contacts (owner only)
+    //   8. inventory/{itemId}: Pharmacy medicine inventory
+    //   9. sick_leaves/{leaveId}: Doctor-issued medical leave certificates
+    //  10. faculty/{facultyId}: Faculty metadata (Admin SDK managed)
+    //  11. patient_checkins/{checkInId}: Medical center patient check-in logs
+    //  12. access_logs/{logId}: Clinical audit trail ('view_history', 'create_prescription', 'verify_record')
+    //  13. prescriptions/{prescriptionId}: Digital/scanned prescriptions + pharmacist dispensing fields
+    //  14. blood_requests/{requestId}: Emergency peer/medical blood donation requests
+    //  15. campus_config/{docId}: Campus Medical Center hotline, ambulance, and hours configuration
+    // =========================================================================
+
+    // =========================================================================
     // ABSOLUTE SUPER ADMIN OVERRIDE (HIGHEST PRECEDENCE)
     // =========================================================================
     function isSuperAdmin() {
@@ -95,6 +116,216 @@ service cloud.firestore {
       return request.resource.data.get('bloodGroupVerified', false) == false;
     }
 
+    function isValidBloodGroup(bg) {
+      return bg is string && bg in ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+    }
+
+    function isValidDoctorBloodVerification(data) {
+      return data.keys().hasAll([
+               'bloodGroup', 'bloodGroupVerified', 'bloodGroupSource',
+               'verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt', 'updatedAt'
+             ])
+        && isValidBloodGroup(data.bloodGroup)
+        && data.bloodGroupVerified == true
+        && data.bloodGroupSource is string
+        && data.bloodGroupSource.size() > 0
+        && data.bloodGroupSource.size() <= 100
+        && data.verifiedByDoctorUid == request.auth.uid
+        && data.verifiedByDoctorName is string
+        && data.verifiedByDoctorName.size() > 0
+        && data.verifiedByDoctorName.size() <= 120
+        && data.verifiedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserBloodVerification(data) {
+      return data.keys().hasAll(['bloodGroup', 'bloodGroupVerified', 'bloodGroupSource', 'updatedAt'])
+        && isValidBloodGroup(data.bloodGroup)
+        && data.bloodGroupVerified == true
+        && data.bloodGroupSource is string
+        && data.bloodGroupSource.size() > 0
+        && data.bloodGroupSource.size() <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBloodDonorSelfWrite(uid) {
+      return request.resource.data.keys().hasOnly([
+           'uid', 'name', 'displayName', 'bloodGroup', 'bloodGroupVerified',
+           'department', 'hall', 'isAvailable', 'available', 'updatedAt', 'phone'
+         ])
+        && request.resource.data.get('bloodGroupVerified', false) == false
+        && request.resource.data.get('uid', uid) == uid
+        && (!('bloodGroup' in request.resource.data) || (request.resource.data.bloodGroup is string && request.resource.data.bloodGroup.size() <= 40))
+        && (!('displayName' in request.resource.data) || (request.resource.data.displayName is string && request.resource.data.displayName.size() <= 120))
+        && (!('name' in request.resource.data) || (request.resource.data.name is string && request.resource.data.name.size() <= 120))
+        && (!('department' in request.resource.data) || (request.resource.data.department is string && request.resource.data.department.size() <= 150))
+        && (!('hall' in request.resource.data) || (request.resource.data.hall is string && request.resource.data.hall.size() <= 150))
+        && (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable is bool)
+        && (!('available' in request.resource.data) || request.resource.data.available is bool)
+        && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp)
+        && (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 30));
+    }
+
+    function isValidDoctorDonorVerification() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+           'bloodGroup', 'bloodGroupVerified', 'updatedAt'
+         ])
+        && request.resource.data.keys().hasAll(['bloodGroup', 'bloodGroupVerified', 'updatedAt'])
+        && isValidBloodGroup(request.resource.data.bloodGroup)
+        && request.resource.data.bloodGroupVerified == true
+        && request.resource.data.updatedAt is timestamp;
+    }
+
+    function isValidAccessLogCreate() {
+      return request.resource.data.doctorUid == request.auth.uid
+        && (request.resource.data.action in ['view_history', 'create_prescription', 'verify_record'])
+        && request.resource.data.keys().hasOnly([
+             'doctorUid', 'doctorName', 'studentUid', 'studentId', 'action', 'createdAt'
+           ])
+        && request.resource.data.keys().hasAll([
+             'doctorUid', 'doctorName', 'studentUid', 'studentId', 'action', 'createdAt'
+           ])
+        && request.resource.data.doctorUid is string
+        && request.resource.data.doctorUid.size() <= 128
+        && request.resource.data.doctorName is string
+        && request.resource.data.doctorName.size() <= 120
+        && request.resource.data.studentUid is string
+        && request.resource.data.studentUid.size() <= 128
+        && request.resource.data.studentId is string
+        && request.resource.data.studentId.size() <= 64
+        && request.resource.data.action is string
+        && request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidPrescriptionCreate() {
+      return request.resource.data.doctorUid == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+             'studentUid', 'studentId', 'studentName', 'doctorUid', 'doctorName',
+             'doctorDesignation', 'diagnosis', 'items', 'advice', 'followUpDate',
+             'source', 'dispenseStatus', 'createdAt'
+           ])
+        && request.resource.data.keys().hasAll([
+             'studentUid', 'studentId', 'studentName', 'doctorUid', 'doctorName',
+             'doctorDesignation', 'diagnosis', 'items', 'source', 'createdAt'
+           ])
+        && request.resource.data.items is list
+        && request.resource.data.items.size() >= 1
+        && request.resource.data.items.size() <= 20
+        && request.resource.data.diagnosis is string
+        && request.resource.data.diagnosis.size() > 0
+        && request.resource.data.diagnosis.size() <= 1000
+        && request.resource.data.studentUid is string
+        && request.resource.data.studentUid.size() <= 128
+        && request.resource.data.studentId is string
+        && request.resource.data.studentId.size() <= 64
+        && request.resource.data.studentName is string
+        && request.resource.data.studentName.size() <= 120
+        && request.resource.data.doctorUid is string
+        && request.resource.data.doctorUid.size() <= 128
+        && request.resource.data.doctorName is string
+        && request.resource.data.doctorName.size() <= 120
+        && request.resource.data.doctorDesignation is string
+        && request.resource.data.doctorDesignation.size() <= 120
+        && (request.resource.data.source in ['digital', 'scan'])
+        && (!('dispenseStatus' in request.resource.data)
+            || request.resource.data.dispenseStatus in ['PENDING', 'DISPENSED'])
+        && request.resource.data.createdAt is timestamp
+        && (!('advice' in request.resource.data)
+            || (request.resource.data.advice is string && request.resource.data.advice.size() <= 2000))
+        && (!('followUpDate' in request.resource.data) || request.resource.data.followUpDate is timestamp);
+    }
+
+    function isValidPrescriptionDispenseUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+           'dispenseStatus', 'dispensedAt', 'dispensedByUid', 'dispensedByName', 'dispensedItems'
+         ])
+        && resource.data.get('dispenseStatus', 'PENDING') == 'PENDING'
+        && request.resource.data.keys().hasAll([
+             'dispenseStatus', 'dispensedAt', 'dispensedByUid', 'dispensedByName'
+           ])
+        && request.resource.data.dispenseStatus == 'DISPENSED'
+        && request.resource.data.dispensedByUid == request.auth.uid
+        && request.resource.data.dispensedByName is string
+        && request.resource.data.dispensedByName.size() > 0
+        && request.resource.data.dispensedByName.size() <= 120
+        && request.resource.data.dispensedAt is timestamp
+        && (!('dispensedItems' in request.resource.data)
+            || (request.resource.data.dispensedItems is list
+                && request.resource.data.dispensedItems.size() <= 20));
+    }
+
+    function isValidBloodRequestCreate() {
+      return request.resource.data.keys().hasOnly([
+           'requestId', 'requesterUid', 'requesterName', 'requesterRole',
+           'targetDonorUid', 'targetDonorName', 'bloodGroup', 'hospitalLocation',
+           'urgency', 'note', 'status', 'createdAt'
+         ])
+        && request.resource.data.keys().hasAll([
+             'requesterUid', 'requesterName', 'targetDonorUid', 'targetDonorName',
+             'bloodGroup', 'hospitalLocation', 'urgency', 'status', 'createdAt'
+           ])
+        && (!('requestId' in request.resource.data)
+            || (request.resource.data.requestId is string && request.resource.data.requestId.size() <= 128))
+        && request.resource.data.requesterUid == request.auth.uid
+        && request.resource.data.requesterName is string
+        && request.resource.data.requesterName.size() > 0
+        && request.resource.data.requesterName.size() <= 120
+        && (!('requesterRole' in request.resource.data)
+            || (request.resource.data.requesterRole is string && request.resource.data.requesterRole.size() <= 40))
+        && request.resource.data.targetDonorUid is string
+        && request.resource.data.targetDonorUid.size() > 0
+        && request.resource.data.targetDonorUid.size() <= 128
+        && request.resource.data.targetDonorName is string
+        && request.resource.data.targetDonorName.size() > 0
+        && request.resource.data.targetDonorName.size() <= 120
+        && isValidBloodGroup(request.resource.data.bloodGroup)
+        && request.resource.data.hospitalLocation is string
+        && request.resource.data.hospitalLocation.size() > 0
+        && request.resource.data.hospitalLocation.size() <= 200
+        && request.resource.data.urgency in ['CRITICAL', 'URGENT', 'NORMAL']
+        && (!('note' in request.resource.data)
+            || (request.resource.data.note is string && request.resource.data.note.size() <= 400))
+        && request.resource.data.status == 'OPEN'
+        && request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidBloodRequestUpdate() {
+      return (resource.data.targetDonorUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'respondedAt'])
+          && resource.data.status in ['OPEN', 'ACKNOWLEDGED']
+          && request.resource.data.status in ['ACKNOWLEDGED', 'FULFILLED']
+          && (!('respondedAt' in request.resource.data) || request.resource.data.respondedAt is timestamp))
+        || (resource.data.requesterUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && request.resource.data.status in ['FULFILLED', 'CANCELLED'])
+        || (isMedicalStaff()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'respondedAt'])
+          && request.resource.data.status in ['ACKNOWLEDGED', 'FULFILLED', 'CANCELLED']
+          && (!('respondedAt' in request.resource.data) || request.resource.data.respondedAt is timestamp));
+    }
+
+    function isValidCampusConfigWrite() {
+      return request.resource.data.keys().hasOnly([
+           'medicalHotline', 'ambulancePhone', 'morningHours', 'eveningHours',
+           'emergencyCoverage', 'updatedByUid', 'updatedByName', 'updatedAt'
+         ])
+        && (!('medicalHotline' in request.resource.data)
+            || (request.resource.data.medicalHotline is string && request.resource.data.medicalHotline.size() <= 60))
+        && (!('ambulancePhone' in request.resource.data)
+            || (request.resource.data.ambulancePhone is string && request.resource.data.ambulancePhone.size() <= 60))
+        && (!('morningHours' in request.resource.data)
+            || (request.resource.data.morningHours is string && request.resource.data.morningHours.size() <= 100))
+        && (!('eveningHours' in request.resource.data)
+            || (request.resource.data.eveningHours is string && request.resource.data.eveningHours.size() <= 100))
+        && (!('emergencyCoverage' in request.resource.data)
+            || (request.resource.data.emergencyCoverage is string && request.resource.data.emergencyCoverage.size() <= 100))
+        && (!('updatedByUid' in request.resource.data)
+            || (request.resource.data.updatedByUid is string && request.resource.data.updatedByUid.size() <= 128))
+        && (!('updatedByName' in request.resource.data)
+            || (request.resource.data.updatedByName is string && request.resource.data.updatedByName.size() <= 120))
+        && request.resource.data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // 1. users/{uid}
     // =========================================================================
@@ -112,9 +343,13 @@ service cloud.firestore {
         && request.resource.data.get('uid', uid) == uid
         && request.resource.data.get('email', request.auth.token.email) == request.auth.token.email;
 
-      allow update: if isOwner(uid)
-        && !request.resource.data.diff(resource.data).affectedKeys()
-             .hasAny(['role','verificationStatus','bloodGroupVerified','emailType','approved','uid','email']);
+      allow update: if (isOwner(uid)
+          && !request.resource.data.diff(resource.data).affectedKeys()
+               .hasAny(['role','verificationStatus','bloodGroupVerified','emailType','approved','uid','email']))
+        || (isDoctor()
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['bloodGroup', 'bloodGroupVerified', 'bloodGroupSource', 'updatedAt'])
+          && isValidUserBloodVerification(request.resource.data));
 
       allow delete: if false;
     }
@@ -126,9 +361,27 @@ service cloud.firestore {
       allow read: if (isOwner(uid) && isMember()) || isDoctor();
 
       // Split create & update prevents doctor-verified merge trap lockout
-      allow create: if isOwner(uid) && isMember() && bgNotVerified();
-      allow update: if isOwner(uid) && isMember()
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['bloodGroupVerified']);
+      allow create: if (isOwner(uid) && isMember() && bgNotVerified()
+          && !request.resource.data.keys().hasAny(['verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt']))
+        || (isDoctor()
+          && request.resource.data.keys().hasOnly([
+               'studentId', 'bloodGroup', 'bloodGroupVerified', 'bloodGroupSource',
+               'verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt', 'updatedAt'
+             ])
+          && request.resource.data.studentId == uid
+          && uid.size() > 0
+          && uid.size() <= 128
+          && isValidDoctorBloodVerification(request.resource.data));
+
+      allow update: if (isOwner(uid) && isMember()
+          && !request.resource.data.diff(resource.data).affectedKeys()
+               .hasAny(['bloodGroupVerified', 'verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt']))
+        || (isDoctor()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+               'bloodGroup', 'bloodGroupVerified', 'bloodGroupSource',
+               'verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt', 'updatedAt'
+             ])
+          && isValidDoctorBloodVerification(request.resource.data));
 
       allow delete: if false;
     }
@@ -140,9 +393,17 @@ service cloud.firestore {
       allow read, write: if isSuperAdmin();
       allow read: if (isOwner(uid) && isMember()) || isDoctor() || isStaff();
 
-      allow create: if isOwner(uid) && isMember() && bgNotVerified();
-      allow update: if isOwner(uid) && isMember()
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['bloodGroupVerified']);
+      allow create: if isOwner(uid) && isMember() && bgNotVerified()
+        && !request.resource.data.keys().hasAny(['verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt']);
+      allow update: if (isOwner(uid) && isMember()
+          && !request.resource.data.diff(resource.data).affectedKeys()
+               .hasAny(['bloodGroupVerified', 'verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt']))
+        || (isDoctor()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+               'bloodGroup', 'bloodGroupVerified', 'bloodGroupSource',
+               'verifiedByDoctorUid', 'verifiedByDoctorName', 'verifiedAt', 'updatedAt'
+             ])
+          && isValidDoctorBloodVerification(request.resource.data));
 
       allow delete: if false;
     }
@@ -164,22 +425,9 @@ service cloud.firestore {
     // =========================================================================
     match /blood_donors/{uid} {
       allow read: if isMember();
-      allow create, update: if isOwner(uid) && isMember()
-        && request.resource.data.keys().hasOnly([
-             'uid', 'name', 'displayName', 'bloodGroup', 'bloodGroupVerified',
-             'department', 'hall', 'isAvailable', 'available', 'updatedAt', 'phone'
-           ])
-        && request.resource.data.get('bloodGroupVerified', false) == false
-        && request.resource.data.get('uid', uid) == uid
-        && (!('bloodGroup' in request.resource.data) || request.resource.data.bloodGroup is string)
-        && (!('displayName' in request.resource.data) || request.resource.data.displayName is string)
-        && (!('name' in request.resource.data) || request.resource.data.name is string)
-        && (!('department' in request.resource.data) || request.resource.data.department is string)
-        && (!('hall' in request.resource.data) || request.resource.data.hall is string)
-        && (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable is bool)
-        && (!('available' in request.resource.data) || request.resource.data.available is bool)
-        && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp)
-        && (!('phone' in request.resource.data) || request.resource.data.phone is string);
+      allow create: if isOwner(uid) && isMember() && isValidBloodDonorSelfWrite(uid);
+      allow update: if (isOwner(uid) && isMember() && isValidBloodDonorSelfWrite(uid))
+        || (isDoctor() && isValidDoctorDonorVerification());
       allow delete: if isOwner(uid) && isMember();
     }
 
@@ -263,53 +511,41 @@ service cloud.firestore {
     // =========================================================================
     match /access_logs/{logId} {
       allow read: if isSuperAdmin();
-      allow create: if isDoctor()
-        && request.resource.data.doctorUid == request.auth.uid
-        && (request.resource.data.action in ['view_history', 'create_prescription'])
-        && request.resource.data.keys().hasOnly([
-             'doctorUid', 'doctorName', 'studentUid', 'studentId', 'action', 'createdAt'
-           ])
-        && request.resource.data.doctorUid is string
-        && request.resource.data.doctorName is string
-        && request.resource.data.studentUid is string
-        && request.resource.data.studentId is string
-        && request.resource.data.action is string
-        && request.resource.data.createdAt is timestamp;
+      allow create: if isDoctor() && isValidAccessLogCreate();
       allow update, delete: if false;
     }
 
     // =========================================================================
-    // 13. prescriptions/{prescriptionId} (Digital Prescriptions)
+    // 13. prescriptions/{prescriptionId} (Digital Prescriptions & Dispensing)
     // =========================================================================
     match /prescriptions/{prescriptionId} {
-      allow read: if isDoctor() || (isMember() && resource.data.studentUid == request.auth.uid);
-      allow create: if isDoctor()
-        && request.resource.data.doctorUid == request.auth.uid
-        && request.resource.data.keys().hasOnly([
-             'studentUid', 'studentId', 'studentName', 'doctorUid', 'doctorName',
-             'doctorDesignation', 'diagnosis', 'items', 'advice', 'followUpDate',
-             'source', 'createdAt'
-           ])
-        && request.resource.data.keys().hasAll([
-             'studentUid', 'studentId', 'studentName', 'doctorUid', 'doctorName',
-             'doctorDesignation', 'diagnosis', 'items', 'source', 'createdAt'
-           ])
-        && request.resource.data.items is list
-        && request.resource.data.items.size() >= 1
-        && request.resource.data.items.size() <= 20
-        && request.resource.data.diagnosis is string
-        && request.resource.data.diagnosis.size() > 0
-        && request.resource.data.studentUid is string
-        && request.resource.data.studentId is string
-        && request.resource.data.studentName is string
-        && request.resource.data.doctorUid is string
-        && request.resource.data.doctorName is string
-        && request.resource.data.doctorDesignation is string
-        && (request.resource.data.source in ['digital', 'scan'])
-        && request.resource.data.createdAt is timestamp
-        && (!('advice' in request.resource.data) || request.resource.data.advice is string)
-        && (!('followUpDate' in request.resource.data) || request.resource.data.followUpDate is timestamp);
-      allow update, delete: if false;
+      allow read: if isDoctor() || isPharmacist() || isAdmin()
+        || (isMember() && resource.data.studentUid == request.auth.uid);
+      allow create: if isDoctor() && isValidPrescriptionCreate();
+      allow update: if isPharmacist() && isValidPrescriptionDispenseUpdate();
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 14. blood_requests/{requestId} (Emergency Blood Requests)
+    // =========================================================================
+    match /blood_requests/{requestId} {
+      allow read: if isMember()
+        && (resource.data.requesterUid == request.auth.uid
+            || resource.data.targetDonorUid == request.auth.uid
+            || isMedicalStaff());
+      allow create: if isMember() && isValidBloodRequestCreate();
+      allow update: if isMember() && isValidBloodRequestUpdate();
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 15. campus_config/{docId} (Campus Medical Center Configuration)
+    // =========================================================================
+    match /campus_config/{docId} {
+      allow read: if isMember();
+      allow create, update: if isAdmin() && isValidCampusConfigWrite();
+      allow delete: if false;
     }
 
     // =========================================================================

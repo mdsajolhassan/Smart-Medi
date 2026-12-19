@@ -1298,4 +1298,301 @@ describe('Smart Medi Firestore Security Rules Unit Tests (Phase 1 Second Hardeni
     }));
     await assertFails(staffDb.collection('students').doc('student_sajol').delete());
   });
+
+  // 29. Approved Doctor clinical blood group verification (and strict privilege isolation)
+  it('29. Doctor CAN verify student blood group and log verify_record, CANNOT alter user role or self-verify as student', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await db.collection('users').doc('doc_ver').set({
+        uid: 'doc_ver',
+        role: 'doctor',
+        email: 'doc.ver@baust.edu.bd',
+        approved: true,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('users').doc('stu_ver').set({
+        uid: 'stu_ver',
+        role: 'student',
+        email: 'stu.ver@baust.edu.bd',
+        approved: false,
+        verificationStatus: 'verified',
+        bloodGroup: 'B+',
+        bloodGroupVerified: false,
+      });
+      await db.collection('students').doc('stu_ver').set({
+        studentId: '0802420205101137',
+        displayName: 'Test Student',
+        bloodGroup: 'B+',
+        bloodGroupVerified: false,
+      });
+      await db.collection('blood_donors').doc('stu_ver').set({
+        uid: 'stu_ver',
+        displayName: 'Test Student',
+        bloodGroup: 'B+',
+        bloodGroupVerified: false,
+        isAvailable: true,
+      });
+    });
+
+    const docDb = testEnv.authenticatedContext('doc_ver', {
+      email: 'doc.ver@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    const stuDb = testEnv.authenticatedContext('stu_ver', {
+      email: 'stu.ver@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    const now = new Date();
+    const verifyPayload = {
+      bloodGroup: 'B+',
+      bloodGroupVerified: true,
+      bloodGroupSource: 'Verified by Medical Officer',
+      verifiedByDoctorUid: 'doc_ver',
+      verifiedByDoctorName: 'Dr. Fowzia Jahan',
+      verifiedAt: now,
+      updatedAt: now,
+    };
+
+    // Student CANNOT set bloodGroupVerified = true on self
+    await assertFails(stuDb.collection('students').doc('stu_ver').update({
+      bloodGroupVerified: true,
+    }));
+
+    // Doctor CAN verify medical_histories (even create if missing!), students, users blood fields, blood_donors, and log verify_record
+    await assertSucceeds(docDb.collection('medical_histories').doc('stu_ver').set({
+      studentId: 'stu_ver',
+      ...verifyPayload,
+    }));
+    await assertSucceeds(docDb.collection('students').doc('stu_ver').update(verifyPayload));
+    await assertSucceeds(docDb.collection('users').doc('stu_ver').update({
+      bloodGroup: 'B+',
+      bloodGroupVerified: true,
+      bloodGroupSource: 'Verified by Medical Officer',
+      updatedAt: now,
+    }));
+    await assertSucceeds(docDb.collection('blood_donors').doc('stu_ver').update({
+      bloodGroup: 'B+',
+      bloodGroupVerified: true,
+      updatedAt: now,
+    }));
+    await assertSucceeds(docDb.collection('access_logs').doc('log_ver_1').set({
+      doctorUid: 'doc_ver',
+      doctorName: 'Dr. Fowzia Jahan',
+      studentUid: 'stu_ver',
+      studentId: '0802420205101137',
+      action: 'verify_record',
+      createdAt: now,
+    }));
+
+    // Doctor CANNOT modify user role, approved, or email during verification
+    await assertFails(docDb.collection('users').doc('stu_ver').update({
+      bloodGroup: 'B+',
+      bloodGroupVerified: true,
+      bloodGroupSource: 'Verified by Medical Officer',
+      role: 'doctor',
+      updatedAt: now,
+    }));
+    // Doctor CANNOT create donor profile for a student who did not opt in
+    await assertFails(docDb.collection('blood_donors').doc('other_stu').set({
+      uid: 'other_stu',
+      bloodGroup: 'O+',
+      bloodGroupVerified: true,
+      updatedAt: now,
+    }));
+  });
+
+  // 30. Approved Pharmacist CAN read and dispense PENDING prescriptions, CANNOT tamper clinical fields or double-dispense
+  it('30. Pharmacist prescription dispensing state transition & clinical immutability', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await db.collection('users').doc('pharm_1').set({
+        uid: 'pharm_1',
+        role: 'pharmacist',
+        email: 'pharm@baust.edu.bd',
+        approved: true,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('users').doc('doc_1').set({
+        uid: 'doc_1',
+        role: 'doctor',
+        email: 'doc@baust.edu.bd',
+        approved: true,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('users').doc('stu_1').set({
+        uid: 'stu_1',
+        role: 'student',
+        email: 'stu1@baust.edu.bd',
+        approved: false,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('prescriptions').doc('rx_pending').set({
+        studentUid: 'stu_1',
+        studentId: '0802420205101137',
+        studentName: 'Student One',
+        doctorUid: 'doc_1',
+        doctorName: 'Dr. Fowzia Jahan',
+        doctorDesignation: 'Senior Medical Officer',
+        diagnosis: 'Acute Fever',
+        items: [{ name: 'Napa 500mg', dose: '1 tab', frequency: '1+0+1', duration: '3 days' }],
+        source: 'digital',
+        dispenseStatus: 'PENDING',
+        createdAt: new Date(),
+      });
+    });
+
+    const pharmDb = testEnv.authenticatedContext('pharm_1', {
+      email: 'pharm@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+    const docDb = testEnv.authenticatedContext('doc_1', {
+      email: 'doc@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    // Pharmacist CAN read prescription
+    await assertSucceeds(pharmDb.collection('prescriptions').doc('rx_pending').get());
+
+    // Pharmacist CANNOT alter diagnosis while dispensing
+    await assertFails(pharmDb.collection('prescriptions').doc('rx_pending').update({
+      diagnosis: 'Tampered Diagnosis',
+      dispenseStatus: 'DISPENSED',
+      dispensedAt: new Date(),
+      dispensedByUid: 'pharm_1',
+      dispensedByName: 'Md. Mozaffor Hossain',
+    }));
+
+    // Doctor CANNOT mark dispensed
+    await assertFails(docDb.collection('prescriptions').doc('rx_pending').update({
+      dispenseStatus: 'DISPENSED',
+      dispensedAt: new Date(),
+      dispensedByUid: 'doc_1',
+      dispensedByName: 'Dr. Fowzia',
+    }));
+
+    // Pharmacist CAN mark PENDING -> DISPENSED cleanly
+    await assertSucceeds(pharmDb.collection('prescriptions').doc('rx_pending').update({
+      dispenseStatus: 'DISPENSED',
+      dispensedAt: new Date(),
+      dispensedByUid: 'pharm_1',
+      dispensedByName: 'Md. Mozaffor Hossain',
+      dispensedItems: [{ inventoryId: 'med_001', brandName: 'Napa 500mg', quantity: 2 }],
+    }));
+
+    // Pharmacist CANNOT dispense the same prescription twice (already DISPENSED)
+    await assertFails(pharmDb.collection('prescriptions').doc('rx_pending').update({
+      dispenseStatus: 'DISPENSED',
+      dispensedAt: new Date(),
+      dispensedByUid: 'pharm_1',
+      dispensedByName: 'Md. Mozaffor Hossain',
+    }));
+  });
+
+  // 31. Emergency blood_requests isolation & donor response workflow
+  it('31. Blood request creation, donor acknowledgement, and privacy isolation', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      for (const id of ['req_stu', 'donor_stu', 'third_stu']) {
+        await db.collection('users').doc(id).set({
+          uid: id,
+          role: 'student',
+          email: `${id}@baust.edu.bd`,
+          verificationStatus: 'verified',
+          bloodGroupVerified: false,
+        });
+      }
+    });
+
+    const reqDb = testEnv.authenticatedContext('req_stu', {
+      email: 'req_stu@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+    const donorDb = testEnv.authenticatedContext('donor_stu', {
+      email: 'donor_stu@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+    const thirdDb = testEnv.authenticatedContext('third_stu', {
+      email: 'third_stu@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    await assertSucceeds(reqDb.collection('blood_requests').doc('br_1').set({
+      requestId: 'br_1',
+      requesterUid: 'req_stu',
+      requesterName: 'Requester Student',
+      requesterRole: 'student',
+      targetDonorUid: 'donor_stu',
+      targetDonorName: 'Donor Student',
+      bloodGroup: 'O-',
+      hospitalLocation: 'BAUST Medical Center',
+      urgency: 'CRITICAL',
+      status: 'OPEN',
+      createdAt: new Date(),
+    }));
+
+    // Third-party student CANNOT read someone else's private request
+    await assertFails(thirdDb.collection('blood_requests').doc('br_1').get());
+
+    // Donor CAN read and acknowledge
+    await assertSucceeds(donorDb.collection('blood_requests').doc('br_1').get());
+    await assertSucceeds(donorDb.collection('blood_requests').doc('br_1').update({
+      status: 'ACKNOWLEDGED',
+      respondedAt: new Date(),
+    }));
+  });
+
+  // 32. Campus config administration (admin write, member read, student write denied)
+  it('32. Campus Medical Center config allows verified members to read and admins only to write', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      const db = context.firestore();
+      await db.collection('users').doc('admin_1').set({
+        uid: 'admin_1',
+        role: 'admin',
+        email: 'admin@baust.edu.bd',
+        approved: true,
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+      await db.collection('users').doc('stu_cfg').set({
+        uid: 'stu_cfg',
+        role: 'student',
+        email: 'stucfg@baust.edu.bd',
+        verificationStatus: 'verified',
+        bloodGroupVerified: false,
+      });
+    });
+
+    const adminDb = testEnv.authenticatedContext('admin_1', {
+      email: 'admin@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+    const stuDb = testEnv.authenticatedContext('stu_cfg', {
+      email: 'stucfg@baust.edu.bd',
+      email_verified: true,
+    }).firestore();
+
+    await assertSucceeds(adminDb.collection('campus_config').doc('medical_center').set({
+      medicalHotline: '01769675576',
+      ambulancePhone: '01712645975',
+      morningHours: '08:00 AM - 02:00 PM',
+      eveningHours: '05:00 PM - 08:00 PM',
+      emergencyCoverage: '24/7 on Campus Call',
+      updatedByUid: 'admin_1',
+      updatedByName: 'Admin One',
+      updatedAt: new Date(),
+    }));
+
+    await assertSucceeds(stuDb.collection('campus_config').doc('medical_center').get());
+    await assertFails(stuDb.collection('campus_config').doc('medical_center').update({
+      medicalHotline: '01900000000',
+      updatedAt: new Date(),
+    }));
+    await assertFails(adminDb.collection('campus_config').doc('medical_center').delete());
+  });
 });

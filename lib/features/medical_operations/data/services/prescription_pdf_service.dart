@@ -49,7 +49,7 @@ class PrescriptionPdfService {
         : 'Not found - confirm with patient';
 
     final bloodStr = rx.studentBloodGroup?.trim().isNotEmpty == true
-        ? '${rx.studentBloodGroup} (Unverified)'
+        ? '${rx.studentBloodGroup} (${rx.isBloodGroupVerified ? 'Verified' : 'Unverified'})'
         : 'Unverified';
 
     pdf.addPage(
@@ -395,10 +395,14 @@ class PrescriptionPdfService {
     );
   }
 
-  static Future<void> printOrShare(PrescriptionModel rx) async {
-    await Printing.layoutPdf(
-      onLayout: (PdfPageFormat format) async => generatePdf(rx),
-      name: 'Prescription_${rx.studentId}_${rx.id}.pdf',
-    );
+  static Future<bool> printOrShare(PrescriptionModel rx) async {
+    try {
+      return await Printing.layoutPdf(
+        onLayout: (PdfPageFormat format) async => generatePdf(rx),
+        name: 'Prescription_${rx.studentId}_${rx.id}.pdf',
+      );
+    } on MissingPluginException {
+      return false;
+    }
   }
 }

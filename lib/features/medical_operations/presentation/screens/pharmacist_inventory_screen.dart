@@ -2,17 +2,25 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/utils/date_format_utils.dart';
 import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../../core/widgets/smart_medi_drawer.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
+import '../../data/models/prescription_model.dart';
 import 'doctor_dashboard_screen.dart';
 import 'patient_checkin_log_screen.dart';
 
 class PharmacistInventoryScreen extends ConsumerStatefulWidget {
   final bool showAppBar;
-  const PharmacistInventoryScreen({super.key, this.showAppBar = true});
+  final List<PrescriptionModel>? prescriptionsOverride;
+  const PharmacistInventoryScreen({
+    super.key,
+    this.showAppBar = true,
+    this.prescriptionsOverride,
+  });
 
   static Future<void> showAddMedicineDialog(
     BuildContext context, {
@@ -461,34 +469,478 @@ class _PharmacistInventoryScreenState extends ConsumerState<PharmacistInventoryS
   ];
 
   final List<Map<String, dynamic>> _inventory = [];
+  final List<PrescriptionModel> _prescriptions = [];
 
   // Dynamic stock multiplier control (Default: 1x, Options: 1x, 2x, 5x, 10x, 20x)
   int _selectedMultiplier = 1;
   final List<int> _multiplierOptions = [1, 2, 5, 10, 20];
 
+  int _activeSectionIndex = 0; // 0 = Dispensary Stock, 1 = Rx Dispense Queue
+  String _rxStatusFilter = 'PENDING';
   int _dispensedTodayCount = 0;
   String _searchQuery = '';
   bool _filterLowStockOnly = false;
   bool _isLoading = false;
+  bool _isLoadingRx = false;
   String? _streamError;
+  String? _rxStreamError;
   StreamSubscription<QuerySnapshot>? _inventorySubscription;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _rxSubscription;
 
   @override
   void initState() {
     super.initState();
+    if (widget.prescriptionsOverride != null) {
+      _prescriptions.addAll(widget.prescriptionsOverride!);
+    }
     if (Firebase.apps.isEmpty) {
       // Offline / widget-test fallback keeps starter medicines available
       _inventory.addAll(_starterMedicines.map((m) => Map<String, dynamic>.from(m)));
     } else {
       _isLoading = true;
       _listenToInventory();
+      if (widget.prescriptionsOverride == null) {
+        _isLoadingRx = true;
+        _listenToPrescriptions();
+      }
     }
   }
 
   @override
   void dispose() {
     _inventorySubscription?.cancel();
+    _rxSubscription?.cancel();
     super.dispose();
+  }
+
+  void _listenToPrescriptions() {
+    try {
+      _rxSubscription = FirebaseFirestore.instance
+          .collection('prescriptions')
+          .orderBy('createdAt', descending: true)
+          .limit(50)
+          .snapshots()
+          .listen(
+        (snapshot) {
+          if (!mounted) return;
+          final synced = snapshot.docs
+              .map((doc) => PrescriptionModel.fromSnapshot(doc))
+              .toList();
+          setState(() {
+            _isLoadingRx = false;
+            _rxStreamError = null;
+            _prescriptions
+              ..clear()
+              ..addAll(synced);
+          });
+        },
+        onError: (e) {
+          if (!mounted) return;
+          setState(() {
+            _isLoadingRx = false;
+            _rxStreamError = 'Unable to sync prescription dispense queue: $e';
+          });
+        },
+      );
+    } catch (e) {
+      _isLoadingRx = false;
+      _rxStreamError = 'Unable to initialize prescription stream: $e';
+    }
+  }
+
+  static String _normalizeDrugToken(String raw) {
+    var clean = raw.toLowerCase().trim();
+    clean = clean.replaceFirst(
+      RegExp(r'^(tab\.?|cap\.?|syp\.?|inj\.?|drop\.?|oint\.?|inhaler)\s+'),
+      '',
+    );
+    clean = clean.replaceAll(RegExp(r'[^a-z0-9\s]'), ' ');
+    return clean.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  Map<String, dynamic>? _findMatchingInventoryItem(String prescribedName) {
+    final normRx = _normalizeDrugToken(prescribedName);
+    if (normRx.isEmpty) return null;
+    final firstWord = normRx.split(' ').first;
+    for (final item in _inventory) {
+      final brand = _normalizeDrugToken((item['brandName'] ?? '').toString());
+      final generic = _normalizeDrugToken((item['genericName'] ?? '').toString());
+      if (brand.isNotEmpty &&
+          (brand.contains(normRx) ||
+              normRx.contains(brand) ||
+              (firstWord.length >= 3 && brand.startsWith(firstWord)))) {
+        return item;
+      }
+      if (generic.isNotEmpty &&
+          (generic.contains(normRx) ||
+              normRx.contains(generic) ||
+              (firstWord.length >= 3 && generic.contains(firstWord)))) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _openDispensePrescriptionSheet(PrescriptionModel rx) async {
+    final currentUser = ref.read(authControllerProvider).userProfile;
+    final messenger = ScaffoldMessenger.of(context);
+
+    // Prepare mutable per-item allocation list
+    final allocations = rx.items.map((item) {
+      final matched = _findMatchingInventoryItem(item.name);
+      return <String, dynamic>{
+        'rxName': item.name,
+        'dose': item.dose,
+        'frequency': item.frequency,
+        'duration': item.duration,
+        'inventoryId': matched?['id']?.toString(),
+        'inventoryBrand': matched?['brandName']?.toString(),
+        'availableStock': matched?['stockUnits'] as int? ?? 0,
+        'deduct': matched != null && (matched['stockUnits'] as int? ?? 0) > 0,
+        'qty': 1,
+      };
+    }).toList();
+
+    bool isDispensing = false;
+
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => StatefulBuilder(
+        builder: (modalCtx, setModalState) {
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 620),
+              child: Container(
+                padding: EdgeInsets.only(
+                  top: 20,
+                  left: 20,
+                  right: 20,
+                  bottom: MediaQuery.of(modalCtx).viewInsets.bottom + 24,
+                ),
+                decoration: const BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: BaustColors.primaryArmyGreen.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Icon(
+                              Icons.assignment_turned_in_outlined,
+                              color: BaustColors.primaryArmyGreen,
+                              size: 24,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Dispense Rx — ${rx.studentName}',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
+                                    color: BaustColors.textDark,
+                                  ),
+                                ),
+                                Text(
+                                  'ID: ${rx.studentId} • ${rx.diagnosis}',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12, color: BaustColors.textMuted),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close),
+                            onPressed: () => Navigator.pop(modalCtx),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 22),
+                      const Text(
+                        'MATCHED DISPENSARY ITEMS TO DEDUCT',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.8,
+                          color: BaustColors.textMuted,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      for (final alloc in allocations)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: alloc['inventoryId'] != null
+                                  ? BaustColors.primaryArmyGreen.withValues(alpha: 0.35)
+                                  : Colors.grey.shade300,
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '${alloc['rxName']} (${alloc['dose']} • ${alloc['frequency']} • ${alloc['duration']})',
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              if (alloc['inventoryId'] == null)
+                                const Text(
+                                  'No matching SKU in campus dispensary inventory (Patient external purchase)',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: BaustColors.textMuted,
+                                    fontStyle: FontStyle.italic,
+                                  ),
+                                )
+                              else
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  alignment: WrapAlignment.spaceBetween,
+                                  children: [
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Checkbox(
+                                          value: alloc['deduct'] == true,
+                                          activeColor: BaustColors.primaryArmyGreen,
+                                          onChanged: (alloc['availableStock'] as int) > 0
+                                              ? (v) => setModalState(() => alloc['deduct'] = v ?? false)
+                                              : null,
+                                        ),
+                                        Text(
+                                          '${alloc['inventoryBrand']} (${alloc['availableStock']} avail.)',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: (alloc['availableStock'] as int) > 0
+                                                ? BaustColors.primaryNavy
+                                                : BaustColors.emergencyRed,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (alloc['deduct'] == true)
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          IconButton(
+                                            visualDensity: VisualDensity.compact,
+                                            icon: const Icon(Icons.remove_circle_outline, size: 20),
+                                            onPressed: (alloc['qty'] as int) > 1
+                                                ? () => setModalState(() => alloc['qty'] = (alloc['qty'] as int) - 1)
+                                                : null,
+                                          ),
+                                          Text(
+                                            '${alloc['qty']} units',
+                                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                                          ),
+                                          IconButton(
+                                            visualDensity: VisualDensity.compact,
+                                            icon: const Icon(Icons.add_circle_outline, size: 20),
+                                            onPressed: (alloc['qty'] as int) < (alloc['availableStock'] as int)
+                                                ? () => setModalState(() => alloc['qty'] = (alloc['qty'] as int) + 1)
+                                                : null,
+                                          ),
+                                        ],
+                                      ),
+                                  ],
+                                ),
+                            ],
+                          ),
+                        ),
+                      const SizedBox(height: 12),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: BaustColors.primaryArmyGreen,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(double.infinity, 48),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        icon: isDispensing
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                              )
+                            : const Icon(Icons.check_circle_outline),
+                        label: Text(
+                          isDispensing ? 'DISPENSING...' : 'CONFIRM DISPENSE & UPDATE STOCK',
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        onPressed: isDispensing
+                            ? null
+                            : () async {
+                                setModalState(() => isDispensing = true);
+                                final pharmacistUid = (Firebase.apps.isNotEmpty
+                                        ? FirebaseAuth.instance.currentUser?.uid
+                                        : null) ??
+                                    currentUser?.uid ??
+                                    'pharmacist_uid';
+                                final pharmacistName = currentUser?.displayName ?? 'Dispensary Pharmacist';
+
+                                final selectedDeductions = allocations
+                                    .where((a) => a['deduct'] == true && a['inventoryId'] != null)
+                                    .toList();
+                                final int totalUnits = selectedDeductions.fold<int>(
+                                  0,
+                                  (acc, a) => acc + (a['qty'] as int),
+                                );
+                                final dispensedSummary = selectedDeductions
+                                    .map((a) => <String, dynamic>{
+                                          'inventoryId': a['inventoryId'],
+                                          'brandName': a['inventoryBrand'],
+                                          'quantity': a['qty'],
+                                        })
+                                    .toList();
+
+                                try {
+                                  if (Firebase.apps.isNotEmpty && widget.prescriptionsOverride == null) {
+                                    final db = FirebaseFirestore.instance;
+                                    await db.runTransaction((txn) async {
+                                      // Perform all transaction reads before any writes
+                                      final rxRef = db.collection('prescriptions').doc(rx.id);
+                                      final rxSnap = await txn.get(rxRef);
+                                      if (!rxSnap.exists || rxSnap.data() == null) {
+                                        throw StateError('Prescription record not found.');
+                                      }
+                                      final status = (rxSnap.data()!['dispenseStatus'] ?? 'PENDING').toString();
+                                      if (status.toUpperCase() == 'DISPENSED') {
+                                        throw StateError('This prescription has already been dispensed.');
+                                      }
+
+                                      final invSnaps = <Map<String, dynamic>>[];
+                                      for (final d in selectedDeductions) {
+                                        final invRef = db
+                                            .collection(FirestoreCollections.inventory)
+                                            .doc(d['inventoryId'] as String);
+                                        final snap = await txn.get(invRef);
+                                        if (!snap.exists || snap.data() == null) {
+                                          throw StateError('${d['inventoryBrand']} no longer exists in inventory.');
+                                        }
+                                        final current = (snap.data()!['stockUnits'] as num?)?.toInt() ?? 0;
+                                        final qty = d['qty'] as int;
+                                        if (qty > current) {
+                                          throw StateError(
+                                            'Insufficient stock for ${d['inventoryBrand']}: $current available, $qty requested.',
+                                          );
+                                        }
+                                        invSnaps.add({'ref': invRef, 'next': current - qty});
+                                      }
+
+                                      // Now apply all writes atomically
+                                      for (final inv in invSnaps) {
+                                        txn.update(inv['ref'] as DocumentReference<Map<String, dynamic>>, {
+                                          'stockUnits': inv['next'],
+                                          'updatedAt': FieldValue.serverTimestamp(),
+                                        });
+                                      }
+                                      txn.update(rxRef, {
+                                        'dispenseStatus': 'DISPENSED',
+                                        'dispensedAt': FieldValue.serverTimestamp(),
+                                        'dispensedByUid': pharmacistUid,
+                                        'dispensedByName': pharmacistName,
+                                        'dispensedItems': dispensedSummary,
+                                      });
+                                    });
+                                  } else {
+                                    // Offline / unit test update
+                                    if (mounted) {
+                                      setState(() {
+                                        for (final d in selectedDeductions) {
+                                          final idx = _inventory.indexWhere((i) => i['id'] == d['inventoryId']);
+                                          if (idx != -1) {
+                                            final cur = _inventory[idx]['stockUnits'] as int;
+                                            _inventory[idx]['stockUnits'] = (cur - (d['qty'] as int)).clamp(0, 1000000);
+                                          }
+                                        }
+                                        final rxIdx = _prescriptions.indexWhere((p) => p.id == rx.id);
+                                        if (rxIdx != -1) {
+                                          _prescriptions[rxIdx] = PrescriptionModel(
+                                            id: rx.id,
+                                            studentUid: rx.studentUid,
+                                            studentId: rx.studentId,
+                                            studentName: rx.studentName,
+                                            doctorUid: rx.doctorUid,
+                                            doctorName: rx.doctorName,
+                                            doctorDesignation: rx.doctorDesignation,
+                                            diagnosis: rx.diagnosis,
+                                            items: rx.items,
+                                            advice: rx.advice,
+                                            followUpDate: rx.followUpDate,
+                                            source: rx.source,
+                                            dispenseStatus: 'DISPENSED',
+                                            dispensedAt: DateTime.now(),
+                                            dispensedByUid: pharmacistUid,
+                                            dispensedByName: pharmacistName,
+                                            createdAt: rx.createdAt,
+                                          );
+                                        }
+                                      });
+                                    }
+                                  }
+
+                                  if (mounted) {
+                                    setState(() => _dispensedTodayCount += totalUnits);
+                                  }
+                                  if (modalCtx.mounted) Navigator.pop(modalCtx);
+
+                                  messenger.showSnackBar(
+                                    SnackBar(
+                                      backgroundColor: BaustColors.successGreen,
+                                      content: Text(
+                                        totalUnits > 0
+                                            ? 'Dispensed $totalUnits unit(s) for ${rx.studentName} & marked Rx DISPENSED.'
+                                            : 'Prescription marked DISPENSED for ${rx.studentName}.',
+                                      ),
+                                    ),
+                                  );
+                                } catch (e) {
+                                  if (modalCtx.mounted) setModalState(() => isDispensing = false);
+                                  messenger.showSnackBar(
+                                    SnackBar(
+                                      backgroundColor: BaustColors.emergencyRed,
+                                      content: Text('Dispense failed: $e'),
+                                    ),
+                                  );
+                                }
+                              },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   void _listenToInventory() {
@@ -701,11 +1153,103 @@ class _PharmacistInventoryScreenState extends ConsumerState<PharmacistInventoryS
     final totalLowStock =
         _inventory.where((item) => item['stockUnits'] < item['threshold']).length;
 
+    final pendingRxCount = _prescriptions.where((rx) => !rx.isDispensed).length;
+
     final Widget bodyContent = SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            // Section Switcher: Dispensary Stock vs Rx Dispense Queue
+            Container(
+              padding: const EdgeInsets.all(4),
+              margin: const EdgeInsets.only(bottom: 14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.grey.shade200),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => setState(() => _activeSectionIndex = 0),
+                      borderRadius: BorderRadius.circular(9),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                        decoration: BoxDecoration(
+                          color: _activeSectionIndex == 0
+                              ? BaustColors.primaryArmyGreen
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(9),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.inventory_2_outlined,
+                              size: 16,
+                              color: _activeSectionIndex == 0 ? Colors.white : BaustColors.textDark,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'Dispensary Stock',
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: _activeSectionIndex == 0 ? Colors.white : BaustColors.textDark,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => setState(() => _activeSectionIndex = 1),
+                      borderRadius: BorderRadius.circular(9),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                        decoration: BoxDecoration(
+                          color: _activeSectionIndex == 1
+                              ? BaustColors.primaryNavy
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(9),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.receipt_long_outlined,
+                              size: 16,
+                              color: _activeSectionIndex == 1 ? Colors.white : BaustColors.primaryNavy,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'Rx Queue ($pendingRxCount)',
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: _activeSectionIndex == 1 ? Colors.white : BaustColors.primaryNavy,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
             // Top Summary Metrics
             Row(
               children: [
@@ -788,7 +1332,11 @@ class _PharmacistInventoryScreenState extends ConsumerState<PharmacistInventoryS
 
             const SizedBox(height: 14),
 
-            // Multiplier Selector Card (Requirement 1: 1x, 2x, 5x, 10x, 20x)
+            if (_activeSectionIndex == 1) ...[
+              _buildRxQueueSection(),
+              const SizedBox(height: 36),
+            ] else ...[
+              // Multiplier Selector Card (Requirement 1: 1x, 2x, 5x, 10x, 20x)
             Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
@@ -1178,6 +1726,7 @@ class _PharmacistInventoryScreenState extends ConsumerState<PharmacistInventoryS
             ),
 
             const SizedBox(height: 36),
+            ],
           ],
         ),
       );
@@ -1264,6 +1813,189 @@ class _PharmacistInventoryScreenState extends ConsumerState<PharmacistInventoryS
         ],
       ),
       body: bodyContent,
+    );
+  }
+
+  Widget _buildRxQueueSection() {
+    final visiblePrescriptions = _prescriptions.where((rx) {
+      if (_rxStatusFilter == 'PENDING') return !rx.isDispensed;
+      if (_rxStatusFilter == 'DISPENSED') return rx.isDispensed;
+      return true;
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (final filter in ['PENDING', 'DISPENSED', 'ALL'])
+              ChoiceChip(
+                selected: _rxStatusFilter == filter,
+                label: Text(
+                  filter == 'PENDING'
+                      ? 'Pending'
+                      : (filter == 'DISPENSED' ? 'Dispensed' : 'All Rx'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: _rxStatusFilter == filter ? Colors.white : BaustColors.textDark,
+                  ),
+                ),
+                selectedColor: BaustColors.primaryNavy,
+                backgroundColor: Colors.white,
+                onSelected: (_) => setState(() => _rxStatusFilter = filter),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_rxStreamError != null)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.red.shade50,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.red.shade200),
+            ),
+            child: Text(_rxStreamError!, style: const TextStyle(fontSize: 12, color: BaustColors.emergencyRed)),
+          ),
+        if (_isLoadingRx)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (visiblePrescriptions.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: const Column(
+              children: [
+                Icon(Icons.receipt_long_outlined, size: 36, color: BaustColors.textMuted),
+                SizedBox(height: 8),
+                Text(
+                  'No prescriptions in this queue.',
+                  style: TextStyle(fontSize: 13, color: BaustColors.textMuted),
+                ),
+              ],
+            ),
+          )
+        else
+          ListView.separated(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: visiblePrescriptions.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: (context, idx) {
+              final rx = visiblePrescriptions[idx];
+              return Card(
+                elevation: 1,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(
+                    color: rx.isDispensed ? Colors.green.shade200 : Colors.amber.shade300,
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${rx.studentName} (${rx.studentId})',
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                                ),
+                                Text(
+                                  'Dx: ${rx.diagnosis} • ${DateFormatUtils.formatDate(rx.createdAt, fallback: "Recent")}',
+                                  style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: rx.isDispensed ? Colors.green.shade50 : Colors.amber.shade50,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: rx.isDispensed ? Colors.green.shade300 : Colors.amber.shade400,
+                              ),
+                            ),
+                            child: Text(
+                              rx.isDispensed ? 'DISPENSED' : 'PENDING',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: rx.isDispensed ? BaustColors.successGreen : Colors.amber.shade900,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 16),
+                      for (final med in rx.items)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 3),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.medication_liquid, size: 13, color: BaustColors.primaryArmyGreen),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  '${med.name} — ${med.dose}, ${med.frequency}, ${med.duration}',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              rx.isDispensed
+                                  ? 'Dispensed by ${rx.dispensedByName ?? "Pharmacist"}'
+                                  : 'Issued by ${rx.doctorName}',
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+                            ),
+                          ),
+                          if (!rx.isDispensed)
+                            ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: BaustColors.primaryArmyGreen,
+                                foregroundColor: Colors.white,
+                                visualDensity: VisualDensity.compact,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                              ),
+                              icon: const Icon(Icons.outbox_outlined, size: 14),
+                              label: const Text('Dispense & Deduct', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                              onPressed: () => _openDispensePrescriptionSheet(rx),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+      ],
     );
   }
 

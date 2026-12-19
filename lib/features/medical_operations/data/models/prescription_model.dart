@@ -51,12 +51,17 @@ class PrescriptionModel {
   final List<PrescriptionItem> items;
   final String? advice;
   final DateTime? followUpDate;
-  final String source; // strictly 'digital'
+  final String source; // 'digital' | 'scan'
+  final String dispenseStatus; // 'PENDING' | 'DISPENSED'
+  final DateTime? dispensedAt;
+  final String? dispensedByUid;
+  final String? dispensedByName;
   final DateTime? createdAt;
 
   // Optional display metadata (joined on client for PDF/viewing)
   final String? studentDepartment;
   final String? studentBloodGroup;
+  final bool isBloodGroupVerified;
 
   const PrescriptionModel({
     required this.id,
@@ -71,10 +76,17 @@ class PrescriptionModel {
     this.advice,
     this.followUpDate,
     this.source = 'digital',
+    this.dispenseStatus = 'PENDING',
+    this.dispensedAt,
+    this.dispensedByUid,
+    this.dispensedByName,
     this.createdAt,
     this.studentDepartment,
     this.studentBloodGroup,
+    this.isBloodGroupVerified = false,
   });
+
+  bool get isDispensed => dispenseStatus.toUpperCase() == 'DISPENSED';
 
   Map<String, dynamic> toFirestoreMap() {
     final map = <String, dynamic>{
@@ -87,6 +99,7 @@ class PrescriptionModel {
       'diagnosis': diagnosis.trim(),
       'items': items.map((e) => e.toMap()).toList(),
       'source': source,
+      'dispenseStatus': dispenseStatus,
       'createdAt': FieldValue.serverTimestamp(),
     };
     if (advice != null && advice!.trim().isNotEmpty) {
@@ -130,6 +143,13 @@ class PrescriptionModel {
       created = DateTime.tryParse(data['createdAt']);
     }
 
+    DateTime? dispensedAt;
+    if (data['dispensedAt'] is Timestamp) {
+      dispensedAt = (data['dispensedAt'] as Timestamp).toDate();
+    } else if (data['dispensedAt'] is String) {
+      dispensedAt = DateTime.tryParse(data['dispensedAt']);
+    }
+
     return PrescriptionModel(
       id: id,
       studentUid: data['studentUid']?.toString() ?? '',
@@ -143,6 +163,10 @@ class PrescriptionModel {
       advice: data['advice']?.toString(),
       followUpDate: followUp,
       source: data['source']?.toString() ?? 'digital',
+      dispenseStatus: (data['dispenseStatus']?.toString() ?? 'PENDING').toUpperCase(),
+      dispensedAt: dispensedAt,
+      dispensedByUid: data['dispensedByUid']?.toString(),
+      dispensedByName: data['dispensedByName']?.toString(),
       createdAt: created,
     );
   }

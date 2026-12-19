@@ -1,6 +1,10 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/services/campus_config_service.dart';
+import '../../../../core/utils/date_format_utils.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../blood_bank/presentation/screens/blood_donor_directory.dart';
 import '../controllers/sos_controller.dart';
@@ -174,6 +178,7 @@ class _SosScreenState extends ConsumerState<SosScreen>
 
     final authState = ref.watch(authControllerProvider);
     final user = authState.userProfile;
+    final campusConfig = ref.watch(campusConfigProvider).asData?.value ?? const CampusMedicalConfig();
     final isRes = user?.isResidential ?? true;
     final hall = user?.effectiveResidentialHall ?? 'Shaheed Dr. Zikrul Haque Hall (SDZHH)';
     final room = user?.effectiveRoomNumber ?? '402-B';
@@ -224,7 +229,7 @@ class _SosScreenState extends ConsumerState<SosScreen>
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'BAUST Medical Center 24/7 Hotline: ${BaustEmergencyContacts.hotlineDisplay}\nAmbulance: ${BaustEmergencyContacts.ambulanceDisplay}',
+                      'BAUST Medical Center (${campusConfig.emergencyCoverage}) Hotline: ${campusConfig.hotlineDisplay}\nAmbulance: ${campusConfig.ambulanceDisplay}',
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -627,7 +632,73 @@ class _SosScreenState extends ConsumerState<SosScreen>
 
             const SizedBox(height: 16),
 
-            if (sosState.status == SosStatus.triggered)
+            if (sosState.status == SosStatus.triggered) ...[
+              if (Firebase.apps.isNotEmpty &&
+                  sosState.activeAlertId != null &&
+                  !sosState.activeAlertId!.startsWith('demo_'))
+                StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                  stream: FirebaseFirestore.instance
+                      .collection(FirestoreCollections.emergencyAlerts)
+                      .doc(sosState.activeAlertId)
+                      .snapshots(),
+                  builder: (context, alertSnap) {
+                    final alertData = alertSnap.data?.data();
+                    final status = (alertData?['status'] ?? 'TRIGGERED').toString();
+                    final bool isDispatched = status == 'AMBULANCE_DISPATCHED';
+                    final bool isResolved = status == 'RESOLVED';
+                    final Color statusColor = isResolved
+                        ? BaustColors.primaryNavy
+                        : (isDispatched ? BaustColors.successGreen : BaustColors.emergencyRed);
+                    final String statusLabel = isResolved
+                        ? 'EMERGENCY RESOLVED'
+                        : (isDispatched ? 'AMBULANCE DISPATCHED — ON ROUTE' : 'ALERT ACTIVE — AWAITING MEDICAL DISPATCH');
+                    final String ackTime = DateFormatUtils.formatFirestoreTimestamp(
+                      alertData?['acknowledgedAt'] ?? alertData?['triggeredAt'],
+                    );
+
+                    return Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: statusColor.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: statusColor, width: 1.5),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            isDispatched
+                                ? Icons.airport_shuttle
+                                : (isResolved ? Icons.check_circle : Icons.emergency_share),
+                            color: statusColor,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  statusLabel,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12,
+                                    color: statusColor,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Alert ID: ${sosState.activeAlertId} • Updated: $ackTime',
+                                  style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: BaustColors.primaryNavy,
@@ -640,6 +711,7 @@ class _SosScreenState extends ConsumerState<SosScreen>
                   ref.read(sosControllerProvider.notifier).resetAlert();
                 },
               ),
+            ],
           ],
         ),
       ),

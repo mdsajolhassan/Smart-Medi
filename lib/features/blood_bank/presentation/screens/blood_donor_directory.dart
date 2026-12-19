@@ -1,8 +1,12 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/services/campus_config_service.dart';
+import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 
 /// Minimal public donor profile representation in the campus blood bank directory (H2)
 /// Adheres strictly to minimal public fields:
@@ -88,6 +92,9 @@ class _BloodDonorDirectoryScreenState
 
   void _callDonor(BloodDonorRecord donor) {
     final hasPhone = donor.phone != null && donor.phone!.trim().isNotEmpty;
+    final campusConfig =
+        ref.read(campusConfigProvider).asData?.value ?? const CampusMedicalConfig();
+    final messenger = ScaffoldMessenger.of(context);
 
     showDialog(
       context: context,
@@ -103,7 +110,9 @@ class _BloodDonorDirectoryScreenState
               child: const Icon(Icons.phone, color: BaustColors.emergencyRed),
             ),
             const SizedBox(width: 10),
-            const Text('Contact Blood Donor', style: TextStyle(fontSize: 16)),
+            const Expanded(
+              child: Text('Contact Blood Donor', style: TextStyle(fontSize: 16)),
+            ),
           ],
         ),
         content: Column(
@@ -149,7 +158,7 @@ class _BloodDonorDirectoryScreenState
             ),
             const SizedBox(height: 10),
             Text(
-              'Donor Blood Group: ${donor.bloodGroup}',
+              'Donor Blood Group: ${donor.bloodGroup} (${donor.bloodGroupVerified ? "Verified" : "Unverified"})',
               style: const TextStyle(
                 fontWeight: FontWeight.bold,
                 color: BaustColors.emergencyRed,
@@ -157,9 +166,9 @@ class _BloodDonorDirectoryScreenState
             ),
             if (!hasPhone) ...[
               const SizedBox(height: 8),
-              const Text(
-                'This volunteer has chosen to hide their personal contact number. Please coordinate through BAUST Medical Center dispatch.',
-                style: TextStyle(fontSize: 11, color: BaustColors.textMuted),
+              Text(
+                'This volunteer has hidden their personal number. Coordinate through BAUST Medical Center (${campusConfig.hotlineDisplay}) or send an SOS Request.',
+                style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
               ),
             ],
           ],
@@ -174,20 +183,35 @@ class _BloodDonorDirectoryScreenState
               backgroundColor: BaustColors.primaryArmyGreen,
               foregroundColor: Colors.white,
             ),
-            icon: Icon(hasPhone ? Icons.call : Icons.local_hospital, size: 16),
-            label: Text(hasPhone ? 'Dial Now' : 'Call Medical Center'),
+            icon: Icon(hasPhone ? Icons.copy : Icons.local_hospital, size: 16),
+            label: Text(hasPhone
+                ? 'Copy Number'
+                : (campusConfig.hasConfiguredHotline ? 'Copy Hotline' : 'Send SOS Instead')),
             onPressed: () {
               Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  backgroundColor: BaustColors.primaryArmyGreen,
-                  content: Text(
-                    hasPhone
-                        ? 'Simulating call to ${donor.displayName} (${donor.phone})'
-                        : 'Calling BAUST Medical Center (${BaustEmergencyContacts.hotlineDisplay}) to request donor ${donor.displayName}',
+              if (hasPhone) {
+                Clipboard.setData(ClipboardData(text: donor.phone!.trim()));
+                messenger.showSnackBar(
+                  SnackBar(
+                    backgroundColor: BaustColors.primaryArmyGreen,
+                    content: Text(
+                      'Copied ${donor.displayName}\'s number (${donor.phone!.trim()}) to clipboard.',
+                    ),
                   ),
-                ),
-              );
+                );
+              } else if (campusConfig.hasConfiguredHotline) {
+                Clipboard.setData(ClipboardData(text: campusConfig.medicalHotline.trim()));
+                messenger.showSnackBar(
+                  SnackBar(
+                    backgroundColor: BaustColors.primaryArmyGreen,
+                    content: Text(
+                      'Copied BAUST Medical Center hotline (${campusConfig.hotlineDisplay}) to clipboard.',
+                    ),
+                  ),
+                );
+              } else {
+                _sendEmergencyRequest(donor);
+              }
             },
           ),
         ],
@@ -196,47 +220,146 @@ class _BloodDonorDirectoryScreenState
   }
 
   void _sendEmergencyRequest(BloodDonorRecord donor) {
+    final locationController = TextEditingController(text: 'BAUST Medical Center, Saidpur');
+    final noteController = TextEditingController();
+    String selectedUrgency = 'URGENT';
+    bool isSubmitting = false;
+    final messenger = ScaffoldMessenger.of(context);
+    final authUser = ref.read(authControllerProvider).userProfile;
+
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Row(
-          children: [
-            Icon(Icons.emergency_outlined, color: BaustColors.emergencyRed),
-            SizedBox(width: 8),
-            Text('Emergency Blood Request', style: TextStyle(fontSize: 16)),
-          ],
-        ),
-        content: Text(
-          'Send an urgent in-app emergency alert to ${donor.displayName} (${donor.bloodGroup}) at ${donor.hall}?\n\n'
-          'The volunteer will receive a high-priority notification to report to BAUST Medical Center.',
-          style: const TextStyle(fontSize: 13),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.emergency_outlined, color: BaustColors.emergencyRed),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text('Emergency Blood Request', style: TextStyle(fontSize: 16)),
+              ),
+            ],
           ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: BaustColors.emergencyRed,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () {
-              Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  backgroundColor: BaustColors.successGreen,
-                  content: Text(
-                    'Emergency blood request dispatched to ${donor.displayName} (${donor.bloodGroup})!',
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Send an urgent campus blood request to ${donor.displayName} (${donor.bloodGroup}) at ${donor.hall}.',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: selectedUrgency,
+                  decoration: const InputDecoration(
+                    labelText: 'Urgency Level',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'CRITICAL', child: Text('CRITICAL (Immediate Need)')),
+                    DropdownMenuItem(value: 'URGENT', child: Text('URGENT (Today)')),
+                    DropdownMenuItem(value: 'NORMAL', child: Text('NORMAL (Scheduled)')),
+                  ],
+                  onChanged: (val) {
+                    if (val != null) setDialogState(() => selectedUrgency = val);
+                  },
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: locationController,
+                  decoration: const InputDecoration(
+                    labelText: 'Reporting Location *',
+                    hintText: 'e.g. BAUST Medical Center / Combined Military Hospital',
                   ),
                 ),
-              );
-            },
-            child: const Text('SEND SOS REQUEST'),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: noteController,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Clinical / Ward Note (Optional)',
+                    hintText: 'e.g. Whole blood needed for emergency stabilization',
+                  ),
+                ),
+              ],
+            ),
           ),
-        ],
+          actions: [
+            TextButton(
+              onPressed: isSubmitting ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: BaustColors.emergencyRed,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: isSubmitting
+                  ? null
+                  : () async {
+                      final location = locationController.text.trim().isNotEmpty
+                          ? locationController.text.trim()
+                          : 'BAUST Medical Center';
+                      setDialogState(() => isSubmitting = true);
+
+                      try {
+                        if (Firebase.apps.isNotEmpty) {
+                          final requesterUid =
+                              FirebaseAuth.instance.currentUser?.uid ??
+                              authUser?.uid ??
+                              '';
+                          if (requesterUid.isEmpty) {
+                            throw StateError('Please sign in first to dispatch a blood request.');
+                          }
+                          final docRef = FirebaseFirestore.instance
+                              .collection('blood_requests')
+                              .doc();
+                          await docRef.set({
+                            'requestId': docRef.id,
+                            'requesterUid': requesterUid,
+                            'requesterName': authUser?.displayName ?? 'BAUST Member',
+                            'requesterRole': authUser?.role ?? 'student',
+                            'targetDonorUid': donor.id,
+                            'targetDonorName': donor.displayName,
+                            'bloodGroup': donor.bloodGroup,
+                            'hospitalLocation': location,
+                            'urgency': selectedUrgency,
+                            if (noteController.text.trim().isNotEmpty)
+                              'note': noteController.text.trim(),
+                            'status': 'OPEN',
+                            'createdAt': FieldValue.serverTimestamp(),
+                          });
+                        }
+
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        messenger.showSnackBar(
+                          SnackBar(
+                            backgroundColor: BaustColors.successGreen,
+                            content: Text(
+                              'Emergency blood request recorded and sent to ${donor.displayName} (${donor.bloodGroup}).',
+                            ),
+                          ),
+                        );
+                      } catch (e) {
+                        if (dialogCtx.mounted) setDialogState(() => isSubmitting = false);
+                        messenger.showSnackBar(
+                          SnackBar(
+                            backgroundColor: BaustColors.emergencyRed,
+                            content: Text('Failed to dispatch request: $e'),
+                          ),
+                        );
+                      }
+                    },
+              child: Text(isSubmitting ? 'SENDING...' : 'SEND SOS REQUEST'),
+            ),
+          ],
+        ),
       ),
-    );
+    ).whenComplete(() {
+      locationController.dispose();
+      noteController.dispose();
+    });
   }
 
   @override
@@ -468,6 +591,13 @@ class _BloodDonorDirectoryScreenState
                   ],
                 ),
               ),
+
+              // Incoming Urgent Blood Requests addressed to signed-in donor
+              if (Firebase.apps.isNotEmpty &&
+                  (ref.watch(authControllerProvider).userProfile?.uid ?? '').isNotEmpty)
+                _buildIncomingRequestsBanner(
+                  ref.watch(authControllerProvider).userProfile!.uid,
+                ),
 
               // Donors List
               Expanded(
@@ -747,6 +877,101 @@ class _BloodDonorDirectoryScreenState
           );
         },
       ),
+    );
+  }
+
+  Widget _buildIncomingRequestsBanner(String donorUid) {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: FirebaseFirestore.instance
+          .collection('blood_requests')
+          .where('targetDonorUid', isEqualTo: donorUid)
+          .limit(10)
+          .snapshots(),
+      builder: (context, reqSnap) {
+        final docs = (reqSnap.data?.docs ?? const [])
+            .where((d) => (d.data()['status'] ?? '') == 'OPEN')
+            .toList();
+        if (docs.isEmpty) return const SizedBox.shrink();
+
+        final messenger = ScaffoldMessenger.of(context);
+        return Container(
+          width: double.infinity,
+          margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: Colors.red.shade50,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: BaustColors.emergencyRed),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.notifications_active, color: BaustColors.emergencyRed, size: 18),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'URGENT BLOOD REQUESTS FOR YOU (${docs.length})',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: BaustColors.emergencyRed,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              for (final doc in docs.take(2))
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${doc.data()['urgency']} • ${doc.data()['bloodGroup']} needed at ${doc.data()['hospitalLocation']} (by ${doc.data()['requesterName']})',
+                          style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: BaustColors.emergencyRed,
+                          foregroundColor: Colors.white,
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        ),
+                        onPressed: () async {
+                          try {
+                            await doc.reference.update({
+                              'status': 'ACKNOWLEDGED',
+                              'respondedAt': FieldValue.serverTimestamp(),
+                            });
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                backgroundColor: BaustColors.successGreen,
+                                content: Text('Response sent! Please report to the requester location.'),
+                              ),
+                            );
+                          } catch (e) {
+                            messenger.showSnackBar(
+                              SnackBar(
+                                backgroundColor: BaustColors.emergencyRed,
+                                content: Text('Unable to respond: $e'),
+                              ),
+                            );
+                          }
+                        },
+                        child: const Text('Respond', style: TextStyle(fontSize: 11)),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

@@ -1,11 +1,14 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/utils/date_format_utils.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../../../medical_onboarding_ai/presentation/screens/medical_onboarding_screen.dart';
 import '../../../medical_operations/data/models/prescription_model.dart';
 import '../../../medical_operations/data/services/prescription_pdf_service.dart';
+import '../../../medical_operations/data/services/sick_leave_pdf_service.dart';
 import '../widgets/manual_medical_history_modal.dart';
 import 'detailed_medical_history_screen.dart';
 
@@ -30,33 +33,57 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
 
     Stream<DocumentSnapshot<Map<String, dynamic>>>? historyStream;
     Stream<List<PrescriptionModel>>? prescriptionsStream;
+    Stream<List<SickLeaveRecord>>? sickLeavesStream;
 
-    try {
-      historyStream = FirebaseFirestore.instance
-          .collection('medical_histories')
-          .doc(user.uid)
-          .snapshots();
-    } catch (_) {
-      historyStream = null;
-    }
+    if (Firebase.apps.isNotEmpty) {
+      try {
+        historyStream = FirebaseFirestore.instance
+            .collection('medical_histories')
+            .doc(user.uid)
+            .snapshots();
+      } catch (_) {
+        historyStream = null;
+      }
 
-    try {
-      prescriptionsStream = FirebaseFirestore.instance
-          .collection('prescriptions')
-          .where('studentUid', isEqualTo: user.uid)
-          .limit(100)
-          .snapshots()
-          .map((snap) {
-            final list = snap.docs.map((doc) => PrescriptionModel.fromSnapshot(doc)).toList();
-            list.sort((a, b) {
-              final aDate = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-              final bDate = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-              return bDate.compareTo(aDate);
+      try {
+        prescriptionsStream = FirebaseFirestore.instance
+            .collection('prescriptions')
+            .where('studentUid', isEqualTo: user.uid)
+            .limit(100)
+            .snapshots()
+            .map((snap) {
+              final list = snap.docs.map((doc) => PrescriptionModel.fromSnapshot(doc)).toList();
+              list.sort((a, b) {
+                final aDate = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+                final bDate = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+                return bDate.compareTo(aDate);
+              });
+              return list;
             });
-            return list;
-          });
-    } catch (_) {
-      prescriptionsStream = null;
+      } catch (_) {
+        prescriptionsStream = null;
+      }
+
+      try {
+        sickLeavesStream = FirebaseFirestore.instance
+            .collection('sick_leaves')
+            .where('studentId', isEqualTo: user.uid)
+            .limit(50)
+            .snapshots()
+            .map((snap) {
+              final list = snap.docs
+                  .map((doc) => SickLeaveRecord.fromMap(doc.id, doc.data()))
+                  .toList();
+              list.sort((a, b) {
+                final aDate = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+                final bDate = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+                return bDate.compareTo(aDate);
+              });
+              return list;
+            });
+      } catch (_) {
+        sickLeavesStream = null;
+      }
     }
 
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
@@ -73,18 +100,30 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
         final rawSource = (data?['bloodGroupSource'] ?? user.bloodGroupSource ?? '').toString().toLowerCase();
         final bool isSelfReported = rawSource.contains('self-reported') ||
             (data?['clinicalSummary']?.toString().toLowerCase().contains('self-reported') ?? false);
-        final bool isAiExtracted = data != null && data.isNotEmpty && !isSelfReported;
+        final bool isAiExtracted = data != null && data.isNotEmpty && !isSelfReported && data['bloodGroupVerified'] != true;
         final String screenTitle = isAiExtracted ? 'AI Medical Summary' : 'Medical Summary';
+
+        Widget wrapWithSickLeaves(List<PrescriptionModel> rxList) {
+          if (sickLeavesStream == null) {
+            return _buildContent(context, ref, user, data, rxList, const []);
+          }
+          return StreamBuilder<List<SickLeaveRecord>>(
+            stream: sickLeavesStream,
+            builder: (context, leaveSnap) {
+              return _buildContent(context, ref, user, data, rxList, leaveSnap.data ?? const []);
+            },
+          );
+        }
 
         Widget bodyContent;
         if (prescriptionsStream == null) {
-          bodyContent = _buildContent(context, ref, user, data, const []);
+          bodyContent = wrapWithSickLeaves(const []);
         } else {
           bodyContent = StreamBuilder<List<PrescriptionModel>>(
             stream: prescriptionsStream,
             builder: (context, rxSnapshot) {
               final rxList = rxSnapshot.data ?? const [];
-              return _buildContent(context, ref, user, data, rxList);
+              return wrapWithSickLeaves(rxList);
             },
           );
         }
@@ -156,18 +195,22 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
     UserProfile user,
     Map<String, dynamic>? data,
     List<PrescriptionModel> rxList,
+    List<SickLeaveRecord> sickLeaves,
   ) {
     final rawSource = (data?['bloodGroupSource'] ?? user.bloodGroupSource ?? '').toString().toLowerCase();
+    final bool isVerified = data?['bloodGroupVerified'] == true || user.bloodGroupVerified;
     final bool isSelfReported = rawSource.contains('self-reported') ||
         (data?['clinicalSummary']?.toString().toLowerCase().contains('self-reported') ?? false);
-    final bool isAiExtracted = data != null && data.isNotEmpty && !isSelfReported;
+    final bool isAiExtracted = data != null && data.isNotEmpty && !isSelfReported && !isVerified;
 
     final String headerTitle = isAiExtracted ? 'AI Medical Record' : 'Medical Record';
-    final String headerSubtitle = isAiExtracted
-        ? 'Multimodal clinical extraction powered by AI'
-        : (isSelfReported
-            ? 'Self-reported by student, not yet verified by a Medical Officer'
-            : 'Student clinical record and health profile');
+    final String headerSubtitle = isVerified
+        ? 'Blood group & record clinically verified by BAUST Medical Officer'
+        : (isAiExtracted
+            ? 'Multimodal clinical extraction powered by AI'
+            : (isSelfReported
+                ? 'Self-reported by student, not yet verified by a Medical Officer'
+                : 'Student clinical record and health profile'));
 
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
@@ -226,7 +269,13 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
 
           // Digital Prescriptions Issued by BAUST Medical Center
           if (rxList.isNotEmpty) ...[
-            _buildIssuedPrescriptionsSection(context, user, rxList),
+            _buildIssuedPrescriptionsSection(context, user, rxList, data),
+            const SizedBox(height: 16),
+          ],
+
+          // Official Medical Leave Certificates Issued to Student
+          if (sickLeaves.isNotEmpty) ...[
+            _buildIssuedSickLeavesSection(context, sickLeaves),
             const SizedBox(height: 16),
           ],
 
@@ -596,10 +645,115 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
     );
   }
 
+  Widget _buildIssuedSickLeavesSection(
+    BuildContext context,
+    List<SickLeaveRecord> sickLeaves,
+  ) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.grey.shade200),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.assignment_turned_in_outlined, size: 18, color: BaustColors.primaryArmyGreen),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'MEDICAL LEAVE CERTIFICATES (${sickLeaves.length})',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.8,
+                    color: BaustColors.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          for (final leave in sickLeaves)
+            Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          leave.diagnosis.isNotEmpty ? leave.diagnosis : 'Medical Leave Certificate',
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: BaustColors.primaryNavy),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: BaustColors.primaryArmyGreen.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '${leave.days} ${leave.days == 1 ? "Day" : "Days"}',
+                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: BaustColors.primaryArmyGreen),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Ref: ${leave.leaveId} • ${leave.startDate} to ${leave.endDate}',
+                    style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
+                  ),
+                  if (leave.doctorNote.trim().isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      leave.doctorNote.trim(),
+                      style: const TextStyle(fontSize: 11, color: Color(0xFF475569), fontStyle: FontStyle.italic),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: BaustColors.primaryArmyGreen,
+                        side: const BorderSide(color: BaustColors.primaryArmyGreen),
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      ),
+                      icon: const Icon(Icons.picture_as_pdf_outlined, size: 14),
+                      label: const Text('Download Certificate PDF', style: TextStyle(fontSize: 11)),
+                      onPressed: () => SickLeavePdfService.printOrShare(leave),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildIssuedPrescriptionsSection(
     BuildContext context,
     UserProfile user,
     List<PrescriptionModel> rxList,
+    Map<String, dynamic>? historyData,
   ) {
     return Container(
       width: double.infinity,
@@ -629,16 +783,20 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
           ),
           const SizedBox(height: 12),
           for (final rx in rxList)
-            _buildPrescriptionCard(context, user, rx),
+            _buildPrescriptionCard(context, user, rx, historyData),
         ],
       ),
     );
   }
 
-  Widget _buildPrescriptionCard(BuildContext context, UserProfile user, PrescriptionModel rx) {
-    final dateStr = rx.createdAt != null
-        ? '${rx.createdAt!.day.toString().padLeft(2, '0')}/${rx.createdAt!.month.toString().padLeft(2, '0')}/${rx.createdAt!.year}'
-        : 'Recent';
+  Widget _buildPrescriptionCard(
+    BuildContext context,
+    UserProfile user,
+    PrescriptionModel rx,
+    Map<String, dynamic>? historyData,
+  ) {
+    final dateStr = DateFormatUtils.formatDate(rx.createdAt, fallback: 'Recent');
+    final isVerified = historyData?['bloodGroupVerified'] == true || user.bloodGroupVerified;
 
     final enrichedRx = PrescriptionModel(
       id: rx.id,
@@ -653,9 +811,14 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
       advice: rx.advice,
       followUpDate: rx.followUpDate,
       source: rx.source,
+      dispenseStatus: rx.dispenseStatus,
+      dispensedAt: rx.dispensedAt,
+      dispensedByUid: rx.dispensedByUid,
+      dispensedByName: rx.dispensedByName,
       createdAt: rx.createdAt,
       studentDepartment: user.department,
-      studentBloodGroup: user.bloodGroup,
+      studentBloodGroup: historyData?['bloodGroup']?.toString() ?? user.bloodGroup,
+      isBloodGroupVerified: isVerified,
     );
 
     return Container(
@@ -722,24 +885,47 @@ class MedicalHistoryTabScreen extends ConsumerWidget {
           if (rx.followUpDate != null) ...[
             const SizedBox(height: 4),
             Text(
-              'Follow-up: ${rx.followUpDate!.day}/${rx.followUpDate!.month}/${rx.followUpDate!.year}',
+              'Follow-up: ${DateFormatUtils.formatDate(rx.followUpDate)}',
               style: const TextStyle(fontSize: 11, color: BaustColors.primaryNavy, fontWeight: FontWeight.w600),
             ),
           ],
           const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerRight,
-            child: OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: BaustColors.primaryNavy,
-                side: const BorderSide(color: BaustColors.primaryNavy),
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: rx.isDispensed ? Colors.green.shade50 : Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: rx.isDispensed ? Colors.green.shade300 : Colors.amber.shade300,
+                  ),
+                ),
+                child: Text(
+                  rx.isDispensed ? 'DISPENSED BY PHARMACY' : 'PENDING PHARMACY DISPENSE',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                    color: rx.isDispensed ? BaustColors.successGreen : Colors.amber.shade900,
+                  ),
+                ),
               ),
-              icon: const Icon(Icons.print_outlined, size: 14),
-              label: const Text('Print / Save PDF', style: TextStyle(fontSize: 11)),
-              onPressed: () => PrescriptionPdfService.printOrShare(enrichedRx),
-            ),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: BaustColors.primaryNavy,
+                  side: const BorderSide(color: BaustColors.primaryNavy),
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                ),
+                icon: const Icon(Icons.print_outlined, size: 14),
+                label: const Text('Print / Save PDF', style: TextStyle(fontSize: 11)),
+                onPressed: () => PrescriptionPdfService.printOrShare(enrichedRx),
+              ),
+            ],
           ),
         ],
       ),

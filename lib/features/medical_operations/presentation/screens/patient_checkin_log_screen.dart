@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/config/auth_config.dart';
 import '../../../../core/constants/baust_constants.dart';
+import '../../../../core/utils/date_format_utils.dart';
 import '../../../../core/widgets/modal_controller_scope.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
 import '../controllers/patient_checkin_controller.dart';
@@ -511,7 +512,7 @@ class _PatientCheckInLogScreenState extends ConsumerState<PatientCheckInLogScree
                               const Icon(Icons.access_time, size: 14, color: BaustColors.textMuted),
                               const SizedBox(width: 4),
                               Text(
-                                '${log.arrivalTime.day.toString().padLeft(2, '0')}/${log.arrivalTime.month.toString().padLeft(2, '0')}/${log.arrivalTime.year} at ${log.arrivalTime.hour.toString().padLeft(2, '0')}:${log.arrivalTime.minute.toString().padLeft(2, '0')}',
+                                DateFormatUtils.formatDateTime(log.arrivalTime),
                                 style: const TextStyle(fontSize: 11, color: BaustColors.textMuted),
                               ),
                               const Spacer(),

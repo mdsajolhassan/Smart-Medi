@@ -3,10 +3,12 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/baust_constants.dart';
 import '../../../../core/widgets/smart_medi_drawer.dart';
 import '../../../auth_rbac/presentation/controllers/auth_controller.dart';
+import '../../../medical_operations/data/services/sick_leave_pdf_service.dart';
 import '../../../medical_operations/presentation/screens/doctor_dashboard_screen.dart';
 
 class StaffDashboardScreen extends ConsumerStatefulWidget {
@@ -70,6 +72,7 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
               'hall': (data['residentialHall'] ?? 'Campus Resident').toString(),
               'room': (data['roomNumber'] ?? 'N/A').toString(),
               'blood': (data['bloodGroup'] ?? 'Unverified').toString(),
+              'bloodVerified': data['bloodGroupVerified'] == true,
               'advisor': (data['advisorName'] ?? data['advisorId'] ?? 'Department Advisor').toString(),
               'flags': List<String>.from(data['criticalFlags'] ?? const []),
               'hasEmergency': data['hasActiveEmergency'] == true,
@@ -113,6 +116,9 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
               'endDate': (data['endDate'] ?? '').toString(),
               'diagnosis': (data['diagnosis'] ?? '').toString(),
               'doctorNote': (data['doctorNote'] ?? '').toString(),
+              'doctorName': (data['doctorName'] ?? 'Medical Officer').toString(),
+              'doctorDesignation': (data['doctorDesignation'] ?? 'BAUST Medical Center').toString(),
+              'createdAt': data['createdAt'],
               'status': (data['status'] ?? 'APPROVED & DISPATCHED').toString(),
             };
           }).toList();
@@ -167,8 +173,8 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
   }
 
   List<Map<String, dynamic>> _getFilteredStudents(UserProfile? user) {
-    final staffDept = user?.department ?? 'Computer Science & Engineering (CSE)';
-    final staffName = user?.displayName ?? 'Dr. Md Nakib Hayat Chowdhury';
+    final staffDept = normalizeSickLeaveDepartment(user?.department);
+    final staffName = user?.displayName ?? 'Faculty / Advisor';
 
     List<Map<String, dynamic>> results = List.from(_allUniversityStudents);
 
@@ -190,10 +196,12 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
         break;
 
       case 'Batch Coordinator':
-        // Batch View: Limited to Coordinator's department and batch
-        results = results
-            .where((s) => s['department'] == staffDept && s['batch'] == '11th Batch')
-            .toList();
+        // Batch View: Limited to Coordinator's department and selected batch filter
+        results = results.where((s) {
+          final matchesDept = s['department'] == staffDept;
+          final matchesBatch = _batchFilter == 'All Batches' || s['batch'] == _batchFilter;
+          return matchesDept && matchesBatch;
+        }).toList();
         break;
 
       case 'Advisor':
@@ -423,7 +431,7 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  user?.displayName ?? 'Dr. Md Nakib Hayat Chowdhury',
+                  user?.displayName ?? 'Faculty / Academic Staff',
                   style: const TextStyle(
                     fontSize: 17,
                     fontWeight: FontWeight.bold,
@@ -431,7 +439,7 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
                   ),
                 ),
                 Text(
-                  '${user?.designation ?? "Head of Department, CSE"} • ${user?.department ?? "Computer Science & Engineering (CSE)"}',
+                  '${user?.designation ?? "Academic Advisor"} • ${user?.department ?? "BAUST Faculty"}',
                   style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
                 ),
                 const SizedBox(height: 4),
@@ -556,7 +564,7 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
       case 'Head of Department':
         return 'Department Leadership: Aggregated clinical data across all batches within your engineering department.';
       case 'Batch Coordinator':
-        return 'Batch Cohort Scope: Focused on your assigned academic batch (11th Batch) with mentor assignment breakdown.';
+        return 'Batch Cohort Scope: Focused on your assigned academic batch with mentor assignment breakdown.';
       case 'Advisor':
       default:
         return 'Guide Advisor Scope: Medical profiles and emergency alerts isolated strictly to your assigned advisees.';
@@ -612,6 +620,39 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
                   ),
                 ),
               ),
+              if (leaves.isNotEmpty)
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: BaustColors.primaryNavy,
+                  ),
+                  icon: const Icon(Icons.copy_all_outlined, size: 15),
+                  label: const Text('Copy CSV', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                  onPressed: () {
+                    String csvCell(String v) => '"${v.replaceAll('"', '""')}"';
+                    final buffer = StringBuffer('LeaveID,StudentName,Roll,Department,Days,StartDate,EndDate,Diagnosis,Status\n');
+                    for (final l in leaves) {
+                      buffer.writeln([
+                        csvCell((l['leaveId'] ?? '').toString()),
+                        csvCell((l['studentName'] ?? '').toString()),
+                        csvCell((l['studentRoll'] ?? '').toString()),
+                        csvCell((l['department'] ?? '').toString()),
+                        '${l['days'] ?? 1}',
+                        csvCell((l['startDate'] ?? '').toString()),
+                        csvCell((l['endDate'] ?? '').toString()),
+                        csvCell((l['diagnosis'] ?? '').toString()),
+                        csvCell((l['status'] ?? '').toString()),
+                      ].join(','));
+                    }
+                    Clipboard.setData(ClipboardData(text: buffer.toString()));
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        backgroundColor: BaustColors.successGreen,
+                        content: Text('Copied ${leaves.length} sick leave record(s) as CSV for reporting.'),
+                      ),
+                    );
+                  },
+                ),
             ],
           ),
           const SizedBox(height: 8),
@@ -673,6 +714,27 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
                         style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                       ),
                     ],
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: BaustColors.primaryNavy,
+                          side: const BorderSide(color: BaustColors.primaryNavy),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        ),
+                        icon: const Icon(Icons.picture_as_pdf_outlined, size: 14),
+                        label: const Text('Certificate PDF', style: TextStyle(fontSize: 11)),
+                        onPressed: () {
+                          final record = SickLeaveRecord.fromMap(
+                            (leave['leaveId'] ?? 'leave').toString(),
+                            Map<String, dynamic>.from(leave),
+                          );
+                          SickLeavePdfService.printOrShare(record);
+                        },
+                      ),
+                    ),
                   ],
                 ),
               );
@@ -764,8 +826,9 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
             ),
           ],
 
-          // Batch selector for Head of Dept tier
-          if (_activeHierarchyTier == 'Head of Department') ...[
+          // Batch selector for Head of Dept & Batch Coordinator tiers
+          if (_activeHierarchyTier == 'Head of Department' ||
+              _activeHierarchyTier == 'Batch Coordinator') ...[
             const SizedBox(height: 10),
             DropdownButtonFormField<String>(
               initialValue: _batchFilter,
@@ -868,9 +931,13 @@ class _StaffDashboardScreenState extends ConsumerState<StaffDashboardScreen> {
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text(
-                    student['blood'],
-                    style: const TextStyle(
-                      color: BaustColors.emergencyRed,
+                    student['bloodVerified'] == true
+                        ? '${student['blood']} Verified'
+                        : student['blood'],
+                    style: TextStyle(
+                      color: student['bloodVerified'] == true
+                          ? BaustColors.successGreen
+                          : BaustColors.emergencyRed,
                       fontWeight: FontWeight.bold,
                       fontSize: 12,
                     ),
